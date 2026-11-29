@@ -7,8 +7,9 @@ on:
       - 'ios/**'
       - '.github/workflows/build-ios.yml'
   workflow_dispatch:
-  release:
-    types: [ published ]
+
+permissions:
+  contents: write
 
 jobs:
   build-ipa:
@@ -75,16 +76,32 @@ jobs:
             find build/DerivedData -maxdepth 5
             exit 1
           fi
-          rm -rf build/Payload SpatialPlay-unsigned.ipa
+          rm -rf build/Payload SpatialPlay.ipa
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           cd build
-          zip -qry ../SpatialPlay-unsigned.ipa Payload
-          ls -lh ../SpatialPlay-unsigned.ipa
+          zip -qry ../SpatialPlay.ipa Payload
+          ls -lh ../SpatialPlay.ipa
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v2.0.${{ github.run_number }}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES="Automated unsigned iOS build (arm64, MPVKit) from commit \`${SHORT_SHA}\`."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ios/SpatialPlay.ipa --clobber
+          else
+            gh release create "$TAG" ios/SpatialPlay.ipa \
+              --title "SpatialPlay ${TAG}" \
+              --notes "$NOTES" \
+              --latest
+          fi
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: SpatialPlay-unsigned-ipa
-          path: ios/SpatialPlay-unsigned.ipa
+          path: ios/SpatialPlay.ipa
           retention-days: 30
