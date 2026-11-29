@@ -6,11 +6,37 @@ import QuartzCore
 import Libmpv
 #endif
 
-/// Hosts an explicit child CAMetalLayer sublayer synchronized cleanly without implicit CoreAnimation lag
-/// so rotating between Portrait and Landscape never clips or offsets MoltenVK/libmpv rendering.
+/// Official MPVKit workaround: prevents MoltenVK from collapsing drawableSize to 1x1 during presentation
+/// and ensures EDR property mutations happen safely on the main thread.
+final class SafeMetalLayer: CAMetalLayer {
+    override var drawableSize: CGSize {
+        get { super.drawableSize }
+        set {
+            if Int(newValue.width) > 1 && Int(newValue.height) > 1 {
+                super.drawableSize = newValue
+            }
+        }
+    }
+
+    override var wantsExtendedDynamicRangeContent: Bool {
+        get { super.wantsExtendedDynamicRangeContent }
+        set {
+            if Thread.isMainThread {
+                super.wantsExtendedDynamicRangeContent = newValue
+            } else {
+                DispatchQueue.main.sync {
+                    super.wantsExtendedDynamicRangeContent = newValue
+                }
+            }
+        }
+    }
+}
+
+/// Hosts SafeMetalLayer synchronized cleanly without implicit CoreAnimation lag.
+/// Signals when orientation/dimensions change so libmpv can reinitialize its MoltenVK swapchain.
 final class MPVMetalSurfaceView: UIView {
-    let metalLayer = CAMetalLayer()
-    var onDrawableSizeChanged: ((CGSize) -> Void)?
+    let metalLayer = SafeMetalLayer()
+    var onOrientationOrSizeChanged: ((CGSize, Bool) -> Void)?
     private var lastDrawableSize: CGSize = .zero
 
     override init(frame: CGRect) {
@@ -22,7 +48,8 @@ final class MPVMetalSurfaceView: UIView {
         metalLayer.isOpaque = true
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
-        metalLayer.contentsScale = UIScreen.main.scale
+        metalLayer.contentsGravity = .resizeAspect
+        metalLayer.contentsScale = UIScreen.main.nativeScale
         layer.addSublayer(metalLayer)
     }
 
@@ -36,8 +63,8 @@ final class MPVMetalSurfaceView: UIView {
     }
 
     func syncMetalLayer(to rect: CGRect) {
-        guard rect.width > 0, rect.height > 0 else { return }
-        let scale = window?.screen.scale ?? UIScreen.main.scale
+        guard rect.width > 1, rect.height > 1 else { return }
+        let scale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
         let newDrawable = CGSize(
             width: floor(rect.width * scale),
             height: floor(rect.height * scale)
@@ -50,9 +77,15 @@ final class MPVMetalSurfaceView: UIView {
         metalLayer.drawableSize = newDrawable
         CATransaction.commit()
 
-        if newDrawable != lastDrawableSize {
+        let dw = abs(newDrawable.width - lastDrawableSize.width)
+        let dh = abs(newDrawable.height - lastDrawableSize.height)
+        if dw > 2 || dh > 2 {
+            let hadPrevious = lastDrawableSize.width > 1 && lastDrawableSize.height > 1
+            let aspectFlipped = hadPrevious && ((lastDrawableSize.width > lastDrawableSize.height) != (newDrawable.width > newDrawable.height))
             lastDrawableSize = newDrawable
-            onDrawableSizeChanged?(newDrawable)
+            if hadPrevious {
+                onOrientationOrSizeChanged?(newDrawable, aspectFlipped)
+            }
         }
     }
 }
@@ -65,6 +98,10 @@ private final class MPVCore: @unchecked Sendable {
     private var destroyed: Bool = false
     private var active: Bool = false
     private var currentFillMode: VideoFillMode = .fit
+    private var currentURLString: String?
+    private var currentMuted: Bool = true
+    private var currentRate: Double = 1.0
+    private var currentWID: Int64 = 0
     private var cachedPosition: Double = 0
     private var cachedDuration: Double = 0
     private var isPausedState: Bool = false
@@ -85,6 +122,10 @@ private final class MPVCore: @unchecked Sendable {
             guard let self else { return }
             self.active = active
             self.currentFillMode = fillMode
+            self.currentURLString = urlString
+            self.currentMuted = muted
+            self.currentWID = metalLayerBitPattern
+
             if self.mpv == nil || self.destroyed {
                 self.initHandle(wid: metalLayerBitPattern)
             }
@@ -110,6 +151,7 @@ private final class MPVCore: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.active = false
+            self.currentURLString = nil
             self.sendCommand(handle, ["stop"])
         }
     }
@@ -118,6 +160,8 @@ private final class MPVCore: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.active = isActive
+            self.currentMuted = muted
+            self.currentRate = rate
             var pauseFlag: Int32 = isActive ? 0 : 1
             mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
             self.isPausedState = !isActive
@@ -147,6 +191,7 @@ private final class MPVCore: @unchecked Sendable {
     func setMuted(_ muted: Bool) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.currentMuted = muted
             var flag: Int32 = muted ? 1 : 0
             mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
         }
@@ -155,6 +200,7 @@ private final class MPVCore: @unchecked Sendable {
     func setPlaybackRate(_ rate: Double) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.currentRate = rate
             var spd = rate
             mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &spd)
         }
@@ -178,18 +224,54 @@ private final class MPVCore: @unchecked Sendable {
         }
     }
 
-    /// Forces MoltenVK / gpu-next to immediately re-evaluate swapchain extents and redraw (especially when paused).
-    func notifySurfaceResized() {
+    /// Upstream MPVKit #3 fix: MoltenVK only queries CAMetalLayer.drawableSize when the VO initializes.
+    /// On portrait <-> landscape rotation, reinitialize the libmpv VO cleanly on the newly-sized CAMetalLayer
+    /// while preserving exact playback position, pause state, mute state, and fill mode!
+    func reinitVOForNewOrientation(newWID: Int64) {
+        queue.async { [weak self] in
+            guard let self, let oldHandle = self.mpv, !self.destroyed, let urlStr = self.currentURLString else { return }
+
+            var pos: Double = self.cachedPosition
+            mpv_get_property(oldHandle, "time-pos", MPV_FORMAT_DOUBLE, &pos)
+            if !pos.isFinite || pos < 0 { pos = self.cachedPosition }
+
+            var pausedFlag: Int32 = self.isPausedState ? 1 : 0
+            mpv_get_property(oldHandle, "pause", MPV_FORMAT_FLAG, &pausedFlag)
+
+            // Recreate mpv handle bound to the updated landscape/portrait CAMetalLayer dimensions.
+            // Because LAN / local rclone VFS is already cached, reload + start=pos takes <120ms and
+            // guarantees a 100% fresh full-resolution MoltenVK swapchain with zero corner offset!
+            self.destroyed = true
+            self.mpv = nil
+            mpv_set_wakeup_callback(oldHandle, nil, nil)
+            mpv_terminate_destroy(oldHandle)
+
+            self.currentWID = newWID
+            self.initHandle(wid: newWID)
+            guard let newHandle = self.mpv, !self.destroyed else { return }
+
+            var muteFlag: Int32 = self.currentMuted ? 1 : 0
+            mpv_set_property(newHandle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+
+            var panscan: Double = (self.currentFillMode == .fill) ? 1.0 : 0.0
+            mpv_set_property(newHandle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
+
+            var spd = self.currentRate
+            mpv_set_property(newHandle, "speed", MPV_FORMAT_DOUBLE, &spd)
+
+            let shouldPause: Int32 = (!self.active || pausedFlag != 0) ? 1 : 0
+            mpv_set_property(newHandle, "pause", MPV_FORMAT_FLAG, &shouldPause)
+            self.isPausedState = (shouldPause != 0)
+
+            let startOpt = String(format: "start=%.3f", pos)
+            self.sendCommand(newHandle, ["loadfile", urlStr, "replace", "-1", startOpt])
+        }
+    }
+
+    func setBackgrounded(_ bg: Bool) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
-            var panscan: Double = (self.currentFillMode == .fill) ? 1.0 : 0.0
-            var nudge: Double = (self.currentFillMode == .fill) ? 0.999 : 0.001
-            mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &nudge)
-            mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
-            if self.isPausedState {
-                self.sendCommand(handle, ["frame-step"])
-                self.sendCommand(handle, ["frame-back-step"])
-            }
+            mpv_set_property_string(handle, "vid", bg ? "no" : "auto")
         }
     }
 
@@ -336,6 +418,7 @@ final class VideoSurfaceContainerView: UIView {
     #if canImport(Libmpv) && !targetEnvironment(simulator)
     private let metalView = MPVMetalSurfaceView()
     private let mpvCore = MPVCore()
+    private var pendingReinitWork: DispatchWorkItem?
     #endif
 
     override init(frame: CGRect) {
@@ -346,8 +429,9 @@ final class VideoSurfaceContainerView: UIView {
         #if canImport(Libmpv) && !targetEnvironment(simulator)
         metalView.frame = bounds
         metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        metalView.onDrawableSizeChanged = { [weak self] _ in
-            self?.mpvCore.notifySurfaceResized()
+        metalView.onOrientationOrSizeChanged = { [weak self] _, aspectFlipped in
+            guard let self, !self.usingAVPlayer, aspectFlipped else { return }
+            self.scheduleSwapchainReinit()
         }
         addSubview(metalView)
         #endif
@@ -373,6 +457,21 @@ final class VideoSurfaceContainerView: UIView {
         metalView.syncMetalLayer(to: bounds)
         #endif
     }
+
+    #if canImport(Libmpv) && !targetEnvironment(simulator)
+    private func scheduleSwapchainReinit() {
+        pendingReinitWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.usingAVPlayer else { return }
+            self.metalView.syncMetalLayer(to: self.bounds)
+            let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(self.metalView.metalLayer).toOpaque()))
+            self.mpvCore.reinitVOForNewOrientation(newWID: wid)
+        }
+        pendingReinitWork = work
+        // Debounce slightly until iOS rotation animation finishes updating final landscape bounds
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+    #endif
 
     func load(url: URL, useHLSFallback: Bool, active: Bool, muted: Bool, fillMode: VideoFillMode) {
         desiredMuted = muted

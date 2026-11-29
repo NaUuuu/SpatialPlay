@@ -31,9 +31,14 @@ jobs:
             brew install xcodegen
           fi
 
-      - name: Generate Xcode Project
+      - name: Generate Xcode Project (With Auto-Incrementing Version)
         working-directory: ios
-        run: xcodegen generate
+        run: |
+          VER="2.0.${{ github.run_number }}"
+          BUILD_NUM="${{ github.run_number }}"
+          sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"${VER}\"/" project.yml
+          sed -i '' "s/CURRENT_PROJECT_VERSION: \".*\"/CURRENT_PROJECT_VERSION: \"${BUILD_NUM}\"/" project.yml
+          xcodegen generate
 
       - name: Resolve Swift Packages (MPVKit)
         working-directory: ios
@@ -47,6 +52,8 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build
+          VER="2.0.${{ github.run_number }}"
+          BUILD_NUM="${{ github.run_number }}"
           if ! xcodebuild build \
             -project SpatialPlay.xcodeproj \
             -scheme SpatialPlay \
@@ -54,6 +61,8 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="${VER}" \
+            CURRENT_PROJECT_VERSION="${BUILD_NUM}" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
