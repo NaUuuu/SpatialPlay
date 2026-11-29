@@ -189,4 +189,13 @@ final class APIClient {
         req.httpBody = try JSONEncoder().encode(Empty())
         _ = try await session.data(for: req)
     }
+
+    func prefetchCloudVideo(id: String) {
+        guard let url = URL(string: "\(baseURL)/api/prefetch/\(id)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        Task.detached(priority: .utility) { [session] in
+            _ = try? await session.data(for: req)
+        }
+    }
 }

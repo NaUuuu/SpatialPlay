@@ -430,6 +430,38 @@
       transform: translate(-50%, -50%) scale(1.7);
     }
 
+    .scrubber-buffered {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.38);
+      transition: width 0.25s ease;
+    }
+
+    .loading-pill {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%) scale(0.92);
+      padding: 11px 20px;
+      border-radius: 999px;
+      display: flex; align-items: center; gap: 10px;
+      z-index: 65;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      white-space: nowrap;
+    }
+    .loading-pill.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+    .loading-spinner {
+      width: 18px; height: 18px;
+      border: 2.2px solid rgba(255, 255, 255, 0.25);
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spSpin 0.75s linear infinite;
+    }
+    @keyframes spSpin { to { transform: rotate(360deg); } }
+
     /* Floating Indicators (Play/Pause, Speed, Scrub Bubble, Heart Burst, Toast) */
     .center-play-badge {
       position: absolute;
@@ -867,6 +899,13 @@
   </div>
   <div class="toast liquid-glass" id="toast"></div>
   <div class="scrub-bubble liquid-glass" id="scrubBubble">00:00 / 00:00</div>
+  <div class="loading-pill liquid-glass" id="loadingPill">
+    <div class="loading-spinner"></div>
+    <div style="display:flex;flex-direction:column;gap:1px;">
+      <span id="loadingPctText" style="font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;">加载中...</span>
+      <span id="loadingSpeedText" style="font-size:11px;font-weight:600;color:#7be3ff;font-variant-numeric:tabular-nums;">0 KB/s</span>
+    </div>
+  </div>
 
   <!-- Empty State -->
   <div class="empty-state" id="emptyState">
@@ -933,6 +972,7 @@
 
     <div class="scrubber-wrap" id="scrubber">
       <div class="scrubber-track">
+        <div class="scrubber-buffered" id="scrubberBuffered"></div>
         <div class="scrubber-fill" id="scrubberFill"></div>
         <div class="scrubber-thumb" id="scrubberThumb"></div>
       </div>
@@ -1169,7 +1209,30 @@
       if (i === currentIndex && !isDragging) {
         const item = feedVideos[i];
         updateProgressUI(video.currentTime, video.duration || (item && item.duration) || 0);
+        updateBufferedBar(video);
+        if (video.readyState >= 3) setLoadingHUD(false);
       }
+    });
+
+    video.addEventListener('progress', () => {
+      const i = Number(video.dataset.slideIndex);
+      if (i === currentIndex) updateBufferedBar(video);
+    });
+
+    video.addEventListener('loadstart', () => {
+      if (Number(video.dataset.slideIndex) === currentIndex) setLoadingHUD(true, 0);
+    });
+    video.addEventListener('waiting', () => {
+      if (Number(video.dataset.slideIndex) === currentIndex) setLoadingHUD(true);
+    });
+    video.addEventListener('seeking', () => {
+      if (Number(video.dataset.slideIndex) === currentIndex) setLoadingHUD(true);
+    });
+    video.addEventListener('playing', () => {
+      if (Number(video.dataset.slideIndex) === currentIndex) setLoadingHUD(false);
+    });
+    video.addEventListener('canplay', () => {
+      if (Number(video.dataset.slideIndex) === currentIndex) setLoadingHUD(false);
     });
 
     video.addEventListener('loadedmetadata', () => {
@@ -1177,6 +1240,7 @@
       if (i === currentIndex) {
         const item = feedVideos[i];
         updateProgressUI(video.currentTime, video.duration || (item && item.duration) || 0);
+        updateBufferedBar(video);
       }
     });
 
@@ -1186,8 +1250,64 @@
   const feedEl = document.getElementById('feed');
   const scrubberEl = document.getElementById('scrubber');
   const scrubberFill = document.getElementById('scrubberFill');
+  const scrubberBuffered = document.getElementById('scrubberBuffered');
   const scrubberThumb = document.getElementById('scrubberThumb');
   const scrubBubble = document.getElementById('scrubBubble');
+  const loadingPill = document.getElementById('loadingPill');
+  let speedPollTimer = null;
+
+  function formatSpeed(bps) {
+    if (!bps || bps <= 0) return '0 KB/s';
+    const kb = bps / 1024;
+    if (kb >= 1024) return (kb / 1024).toFixed(1) + ' MB/s';
+    return Math.round(kb) + ' KB/s';
+  }
+
+  function updateBufferedBar(v) {
+    if (!v || !v.duration || !isFinite(v.duration) || v.duration <= 0) {
+      scrubberBuffered.style.width = '0%';
+      return 0;
+    }
+    let end = v.currentTime;
+    try {
+      for (let k = 0; k < v.buffered.length; k++) {
+        if (v.buffered.start(k) <= v.currentTime + 1 && v.buffered.end(k) > end) {
+          end = v.buffered.end(k);
+        }
+      }
+    } catch (_) {}
+    const pct = Math.max(0, Math.min(100, (end / v.duration) * 100));
+    scrubberBuffered.style.width = pct + '%';
+    return Math.max(0, Math.min(100, Math.round(((end - v.currentTime) / 8) * 100)));
+  }
+
+  function setLoadingHUD(visible, forcePct) {
+    if (!visible) {
+      loadingPill.classList.remove('show');
+      if (speedPollTimer) { clearInterval(speedPollTimer); speedPollTimer = null; }
+      return;
+    }
+    if (isDragging) return;
+    loadingPill.classList.add('show');
+    const v = getActiveVideo();
+    const pct = typeof forcePct === 'number' ? forcePct : updateBufferedBar(v);
+    document.getElementById('loadingPctText').textContent = pct > 0 && pct < 100 ? `缓冲中 ${pct}%` : '加载中...';
+
+    if (!speedPollTimer) {
+      const poll = async () => {
+        try {
+          const r = await fetch('/api/stats/speed', { cache: 'no-store' });
+          const d = await r.json();
+          document.getElementById('loadingSpeedText').textContent = formatSpeed(d.bytesPerSec || 0);
+          const av = getActiveVideo();
+          const p = updateBufferedBar(av);
+          if (p > 0 && p < 100) document.getElementById('loadingPctText').textContent = `缓冲中 ${p}%`;
+        } catch (_) {}
+      };
+      poll();
+      speedPollTimer = setInterval(poll, 700);
+    }
+  }
 
   async function init() {
     updateMuteUI();
@@ -1363,7 +1483,13 @@
 
     bindVideoToSlide(currentIndex % 3, currentIndex);
     if (prevIdx >= 0) bindVideoToSlide(prevIdx % 3, prevIdx);
-    if (nextIdx < feedVideos.length) bindVideoToSlide(nextIdx % 3, nextIdx);
+    if (nextIdx < feedVideos.length) {
+      bindVideoToSlide(nextIdx % 3, nextIdx);
+      const nextItem = feedVideos[nextIdx];
+      if (nextItem && nextItem.sourceType === 'rclone') {
+        fetch('/api/prefetch/' + nextItem.id, { method: 'POST' }).catch(() => {});
+      }
+    }
 
     videoPool.forEach(v => {
       const si = Number(v.dataset.slideIndex);
@@ -1478,8 +1604,10 @@
       scrubBubble.textContent = `${formatTime(target)} / ${formatTime(dur)}`;
       scrubBubble.classList.add('show');
       const now = Date.now();
-      if (final || now - lastSeekCall > 110) {
+      const isCloud = item && item.sourceType === 'rclone';
+      if (final || (!isCloud && now - lastSeekCall > 130)) {
         lastSeekCall = now;
+        if (final && isCloud) setLoadingHUD(true, 0);
         try { v.currentTime = target; } catch (_) {}
       }
     };
@@ -1570,7 +1698,9 @@
         scrubBubble.classList.add('show');
         const now = Date.now();
         const v = getActiveVideo();
-        if (v && now - lastSeekCall > 130) {
+        const curItem = feedVideos[currentIndex];
+        const isCloud = curItem && curItem.sourceType === 'rclone';
+        if (v && !isCloud && now - lastSeekCall > 130) {
           lastSeekCall = now;
           try { v.currentTime = targetSeek; } catch (_) {}
         }

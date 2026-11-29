@@ -50,7 +50,40 @@ public sealed class RcloneManager
     private string _latestVersion = "";
     private string _updaterError = "";
 
+    // Rolling 1-second bandwidth meter (bytes transferred per second)
+    private readonly object _speedLock = new();
+    private readonly Queue<(long TickMs, int Bytes)> _speedSamples = new();
+    private long _speedWindowBytes;
+
     public event Action? StatusChanged;
+
+    public void RecordTransferBytes(int count)
+    {
+        if (count <= 0) return;
+        long now = Environment.TickCount64;
+        lock (_speedLock)
+        {
+            _speedSamples.Enqueue((now, count));
+            _speedWindowBytes += count;
+            while (_speedSamples.Count > 0 && now - _speedSamples.Peek().TickMs > 1200)
+            {
+                _speedWindowBytes -= _speedSamples.Dequeue().Bytes;
+            }
+        }
+    }
+
+    public long GetCurrentBytesPerSecond()
+    {
+        long now = Environment.TickCount64;
+        lock (_speedLock)
+        {
+            while (_speedSamples.Count > 0 && now - _speedSamples.Peek().TickMs > 1200)
+            {
+                _speedWindowBytes -= _speedSamples.Dequeue().Bytes;
+            }
+            return (long)(_speedWindowBytes / 1.2);
+        }
+    }
 
     public RcloneManager(ServerCore core)
     {
@@ -429,13 +462,16 @@ public sealed class RcloneManager
                 "--addr", $"127.0.0.1:{port}",
                 "--read-only",
                 "--vfs-cache-mode", "full",
+                "--vfs-fast-fingerprint",
                 "--cache-dir", cacheDir,
-                "--vfs-cache-max-size", "4G",
+                "--vfs-cache-max-size", "6G",
                 "--vfs-cache-max-age", "24h",
-                "--vfs-read-chunk-size", "16M",
-                "--vfs-read-chunk-size-limit", "128M",
-                "--vfs-read-ahead", "64M",
-                "--buffer-size", "32M",
+                "--vfs-read-chunk-streams", "4",
+                "--vfs-read-chunk-size", "2M",
+                "--vfs-read-chunk-size-limit", "32M",
+                "--vfs-read-ahead", "16M",
+                "--vfs-read-wait", "5ms",
+                "--buffer-size", "4M",
                 "--dir-cache-time", "30m"
             })
             {
@@ -523,8 +559,84 @@ public sealed class RcloneManager
         if (!HttpMethods.IsHead(ctx.Request.Method))
         {
             await using var stream = await resp.Content.ReadAsStreamAsync(ctx.RequestAborted);
-            await stream.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
+            var buf = new byte[65536];
+            int n;
+            try
+            {
+                while ((n = await stream.ReadAsync(buf, ctx.RequestAborted)) > 0)
+                {
+                    RecordTransferBytes(n);
+                    await ctx.Response.Body.WriteAsync(buf.AsMemory(0, n), ctx.RequestAborted);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Client cancelled old Range during seek — abort upstream cleanly without hanging
+            }
         }
+    }
+
+    /// <summary>
+    /// Pre-warms loopback `rclone serve http` for all enabled cloud sources at startup so first video has zero cold-start delay.
+    /// </summary>
+    public async Task PrewarmEnabledServersAsync()
+    {
+        var (cfgs, srcs) = _core.GetRcloneSnapshot();
+        var enabledCfgIds = cfgs.Where(c => c.Enabled).Select(c => c.Id).ToHashSet();
+        var pairs = srcs
+            .Where(s => s.Enabled && enabledCfgIds.Contains(s.ConfigId))
+            .Select(s => (s.ConfigId, s.Remote))
+            .Distinct()
+            .ToList();
+
+        foreach (var (cfgId, remote) in pairs)
+        {
+            var dummy = new VideoItem { SourceType = "rclone", RcloneCfgId = cfgId, RcloneRemote = remote, RclonePath = "" };
+            _ = await GetInternalUrlAsync(dummy);
+        }
+    }
+
+    /// <summary>
+    /// Warms up the first 2MB + trailing 512KB (MP4 moov / MKV cues) of a cloud video into local VFS cache
+    /// so swiping to the next video starts instantaneously with zero metadata round-trip delay.
+    /// </summary>
+    public async Task PrefetchVideoHeaderAndTailAsync(VideoItem v, CancellationToken ct)
+    {
+        if (v.SourceType != "rclone" || v.Size <= 0) return;
+        var (url, _) = await GetInternalUrlAsync(v);
+        if (url == null) return;
+
+        async Task FetchRange(long from, long to)
+        {
+            if (from > to || to < 0) return;
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(from, to);
+                using var resp = await _loopbackClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!resp.IsSuccessStatusCode) return;
+                await using var s = await resp.Content.ReadAsStreamAsync(ct);
+                var buf = new byte[65536];
+                int n;
+                while ((n = await s.ReadAsync(buf, ct)) > 0)
+                {
+                    RecordTransferBytes(n);
+                }
+            }
+            catch { }
+        }
+
+        long headEnd = Math.Min(v.Size - 1, (2L * 1024 * 1024) - 1);
+        var headTask = FetchRange(0, headEnd);
+
+        Task tailTask = Task.CompletedTask;
+        if (v.Size > 3L * 1024 * 1024)
+        {
+            long tailStart = Math.Max(headEnd + 1, v.Size - (512L * 1024));
+            tailTask = FetchRange(tailStart, v.Size - 1);
+        }
+
+        await Task.WhenAll(headTask, tailTask);
     }
 
     public void StopServersForConfig(string configId)

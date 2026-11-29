@@ -51,8 +51,31 @@ struct MainFeedView: View {
                     HeartBurstView(point: burst.point)
                 }
 
-                // Center Pause Glyph
-                if store.isPaused && !store.feedVideos.isEmpty {
+                // Center Pause Glyph OR Live Loading Progress + Network Speed Capsule
+                if store.isBuffering && !store.isScrubbing && !store.feedVideos.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.95)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(store.bufferPercent > 0 && store.bufferPercent < 100
+                                 ? "加载中 \(store.bufferPercent)%"
+                                 : "缓冲加载中...")
+                                .font(.system(size: 13, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                            Text(formatTransferSpeed(store.cacheSpeedBytesPerSec))
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.cyan.opacity(0.95))
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .liquidGlass(cornerRadius: 999, tint: .black.opacity(0.32), borderOpacity: 0.28)
+                    .allowsHitTesting(false)
+                    .transition(.scale(scale: 0.9).combined(with: .opacity))
+                } else if store.isPaused && !store.feedVideos.isEmpty {
                     Image(systemName: "play.fill")
                         .font(.system(size: 32, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.92))
@@ -386,13 +409,23 @@ struct MainFeedView: View {
     private var hairlineScrubber: some View {
         GeometryReader { geo in
             let progress = store.duration > 0 ? min(1, max(0, store.currentTime / store.duration)) : 0
+            let bufferedRatio = store.duration > 0
+                ? min(1, max(progress, (store.currentTime + store.bufferedDuration) / store.duration))
+                : 0
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(.white.opacity(0.25))
+                    .fill(.white.opacity(0.22))
                     .frame(height: store.isScrubbing ? 6 : 3)
 
+                // Buffered cache ahead indicator
+                if bufferedRatio > progress {
+                    Capsule()
+                        .fill(.white.opacity(0.42))
+                        .frame(width: max(0, geo.size.width * bufferedRatio), height: store.isScrubbing ? 6 : 3)
+                }
+
                 Capsule()
-                    .fill(.white.opacity(0.95))
+                    .fill(.white.opacity(0.96))
                     .frame(width: max(0, geo.size.width * progress), height: store.isScrubbing ? 6 : 3)
 
                 if store.isScrubbing {
@@ -419,14 +452,22 @@ struct MainFeedView: View {
                         store.scrubDeltaSec = target - store.currentTime
                         store.scrubPreviewTime = target
                         store.currentTime = target
-                        store.onRequestSeek?(target, false)
+                        // For cloud videos, defer seek until finger release so we don't flood cloud Range connections!
+                        if !(store.currentVideo?.isCloud ?? false) {
+                            store.onRequestSeek?(target, false)
+                        }
                     }
                     .onEnded { value in
                         guard store.duration > 0 else { return }
                         let ratio = min(1, max(0, value.location.x / max(1, geo.size.width)))
                         let target = ratio * store.duration
                         store.currentTime = target
-                        store.onRequestSeek?(target, true)
+                        let isCloud = store.currentVideo?.isCloud ?? false
+                        if isCloud {
+                            store.isBuffering = true
+                            store.bufferPercent = 0
+                        }
+                        store.onRequestSeek?(target, !isCloud)
                         store.isScrubbing = false
                         Haptics.light()
                     }

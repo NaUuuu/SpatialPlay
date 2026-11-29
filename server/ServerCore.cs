@@ -146,7 +146,10 @@ public sealed class ServerCore
         _ = Task.Run(async () =>
         {
             if (_rcloneSources.Count > 0)
+            {
+                _ = Rclone.PrewarmEnabledServersAsync();
                 await Rclone.ScanSourcesAsync();
+            }
         }, _cts.Token);
 
         // Local 3-second scanner
@@ -941,6 +944,23 @@ public sealed class ServerCore
         });
 
         app.MapGet("/api/rclone/updater", () => Results.Json(Rclone.GetUpdaterStatus()));
+
+        app.MapGet("/api/stats/speed", () => Results.Json(new { bytesPerSec = Rclone.GetCurrentBytesPerSecond() }));
+
+        app.MapPost("/api/prefetch/{id}", (string id) =>
+        {
+            VideoItem? v;
+            lock (_stateLock) _videoById.TryGetValue(id, out v);
+            if (v != null && v.SourceType == "rclone")
+            {
+                _ = Task.Run(async () =>
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    await Rclone.PrefetchVideoHeaderAndTailAsync(v, cts.Token);
+                });
+            }
+            return Results.Json(new { ok = true });
+        });
 
         // HTTP 206 Range Video Streaming (Local + Rclone VFS Proxy)
         app.MapMethods("/api/stream/{id}", ["GET", "HEAD"], async (HttpContext ctx, string id) =>

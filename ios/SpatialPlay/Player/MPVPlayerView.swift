@@ -105,9 +105,14 @@ private final class MPVCore: @unchecked Sendable {
     private var cachedPosition: Double = 0
     private var cachedDuration: Double = 0
     private var isPausedState: Bool = false
+    private var isBufferingState: Bool = false
+    private var bufferPercent: Int = 0
+    private var cacheSpeedBps: Int64 = 0
+    private var bufferedDurationSec: Double = 0
 
     var onTimeUpdate: ((Double, Double) -> Void)?
     var onPauseChanged: ((Bool) -> Void)?
+    var onBufferingUpdate: ((Bool, Int, Int64, Double) -> Void)?
 
     deinit {
         if let handle = mpv {
@@ -143,6 +148,10 @@ private final class MPVCore: @unchecked Sendable {
 
             self.cachedPosition = 0
             self.cachedDuration = 0
+            self.isBufferingState = active
+            self.bufferPercent = 0
+            self.bufferedDurationSec = 0
+            self.emitBufferingUpdate()
             self.sendCommand(handle, ["loadfile", urlString, "replace"])
         }
     }
@@ -219,6 +228,8 @@ private final class MPVCore: @unchecked Sendable {
         let clamped = max(0, seconds)
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.isBufferingState = true
+            self.emitBufferingUpdate()
             let mode = exact ? "absolute+exact" : "absolute+keyframes"
             self.sendCommand(handle, ["seek", String(format: "%.3f", clamped), mode])
         }
@@ -303,11 +314,15 @@ private final class MPVCore: @unchecked Sendable {
         mpv_set_option_string(handle, "loop-file", "inf")
         mpv_set_option_string(handle, "keep-open", "yes")
         mpv_set_option_string(handle, "cache", "yes")
-        mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
-        mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+        mpv_set_option_string(handle, "cache-secs", "20")
+        mpv_set_option_string(handle, "demuxer-max-bytes", "32MiB")
+        mpv_set_option_string(handle, "demuxer-max-back-bytes", "16MiB")
+        mpv_set_option_string(handle, "demuxer-readahead-secs", "15")
+        mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,multiple_requests=1")
         mpv_set_option_string(handle, "network-timeout", "20")
         mpv_set_option_string(handle, "video-sync", "audio")
-        mpv_set_option_string(handle, "hr-seek", "yes")
+        mpv_set_option_string(handle, "hr-seek", "no")
+        mpv_set_option_string(handle, "vd-lavc-fast", "yes")
         mpv_set_option_string(handle, "ytdl", "no")
 
         guard mpv_initialize(handle) >= 0 else {
@@ -318,6 +333,10 @@ private final class MPVCore: @unchecked Sendable {
         mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 4, "paused-for-cache", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 5, "cache-buffering-state", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 6, "cache-speed", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 7, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)
 
         self.mpv = handle
         self.destroyed = false
@@ -330,6 +349,18 @@ private final class MPVCore: @unchecked Sendable {
         }, ctx)
     }
 
+    private func emitBufferingUpdate() {
+        guard self.active else { return }
+        let buf = self.isBufferingState
+        let pct = self.bufferPercent
+        let spd = self.cacheSpeedBps
+        let dur = self.bufferedDurationSec
+        let cb = self.onBufferingUpdate
+        DispatchQueue.main.async {
+            cb?(buf, pct, spd, dur)
+        }
+    }
+
     func drainEvents() {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
@@ -337,33 +368,68 @@ private final class MPVCore: @unchecked Sendable {
                 guard let eventPtr = mpv_wait_event(handle, 0) else { break }
                 let event = eventPtr.pointee
                 if event.event_id == MPV_EVENT_NONE { break }
-                if event.event_id == MPV_EVENT_PROPERTY_CHANGE, let dataPtr = event.data {
+
+                switch event.event_id {
+                case MPV_EVENT_START_FILE, MPV_EVENT_SEEK:
+                    self.isBufferingState = true
+                    self.emitBufferingUpdate()
+                case MPV_EVENT_PLAYBACK_RESTART:
+                    self.isBufferingState = false
+                    self.bufferPercent = 100
+                    self.emitBufferingUpdate()
+                case MPV_EVENT_PROPERTY_CHANGE:
+                    guard let dataPtr = event.data else { continue }
                     let prop = dataPtr.assumingMemoryBound(to: mpv_event_property.self).pointee
                     if prop.format == MPV_FORMAT_DOUBLE, let valPtr = prop.data {
                         let val = valPtr.assumingMemoryBound(to: Double.self).pointee
                         if event.reply_userdata == 1 {
                             self.cachedPosition = val
+                            if self.isBufferingState && val > 0 {
+                                self.isBufferingState = false
+                                self.emitBufferingUpdate()
+                            }
+                            if self.active {
+                                let pos = self.cachedPosition
+                                let dur = self.cachedDuration
+                                let cb = self.onTimeUpdate
+                                DispatchQueue.main.async { cb?(pos, dur) }
+                            }
                         } else if event.reply_userdata == 2 {
                             self.cachedDuration = val
-                        }
-                        if self.active {
-                            let pos = self.cachedPosition
-                            let dur = self.cachedDuration
-                            let cb = self.onTimeUpdate
-                            DispatchQueue.main.async {
-                                cb?(pos, dur)
+                            if self.active {
+                                let pos = self.cachedPosition
+                                let dur = self.cachedDuration
+                                let cb = self.onTimeUpdate
+                                DispatchQueue.main.async { cb?(pos, dur) }
                             }
+                        } else if event.reply_userdata == 7 {
+                            self.bufferedDurationSec = val
+                            self.emitBufferingUpdate()
                         }
-                    } else if prop.format == MPV_FORMAT_FLAG, event.reply_userdata == 3, let valPtr = prop.data {
-                        let paused = valPtr.assumingMemoryBound(to: Int32.self).pointee != 0
-                        self.isPausedState = paused
-                        if self.active {
-                            let cb = self.onPauseChanged
-                            DispatchQueue.main.async {
-                                cb?(paused)
+                    } else if prop.format == MPV_FORMAT_FLAG, let valPtr = prop.data {
+                        let flag = valPtr.assumingMemoryBound(to: Int32.self).pointee != 0
+                        if event.reply_userdata == 3 {
+                            self.isPausedState = flag
+                            if self.active {
+                                let cb = self.onPauseChanged
+                                DispatchQueue.main.async { cb?(flag) }
                             }
+                        } else if event.reply_userdata == 4 {
+                            self.isBufferingState = flag
+                            self.emitBufferingUpdate()
+                        }
+                    } else if prop.format == MPV_FORMAT_INT64, let valPtr = prop.data {
+                        let val = valPtr.assumingMemoryBound(to: Int64.self).pointee
+                        if event.reply_userdata == 5 {
+                            self.bufferPercent = Int(max(0, min(100, val)))
+                            self.emitBufferingUpdate()
+                        } else if event.reply_userdata == 6 {
+                            self.cacheSpeedBps = max(0, val)
+                            self.emitBufferingUpdate()
                         }
                     }
+                default:
+                    break
                 }
             }
         }
@@ -399,6 +465,13 @@ final class VideoSurfaceContainerView: UIView {
         didSet {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
             mpvCore.onPauseChanged = onPauseChanged
+            #endif
+        }
+    }
+    var onBufferingUpdate: ((Bool, Int, Int64, Double) -> Void)? {
+        didSet {
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            mpvCore.onBufferingUpdate = onBufferingUpdate
             #endif
         }
     }

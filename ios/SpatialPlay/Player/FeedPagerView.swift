@@ -265,13 +265,23 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
             store.scrubDeltaSec = target - scrubStartPos
             store.currentTime = target
 
-            let now = CACurrentMediaTime()
-            if now - lastSeekTimestamp > 0.08 {
-                lastSeekTimestamp = now
-                cell.playerContainer.seek(to: target, exact: false)
+            // For cloud videos, avoid flooding the remote drive with intermediate HTTP Range seeks while dragging!
+            // Seek cleanly ONCE on finger release using fast keyframe jump.
+            let isCloud = store.currentVideo?.isCloud ?? false
+            if !isCloud {
+                let now = CACurrentMediaTime()
+                if now - lastSeekTimestamp > 0.14 {
+                    lastSeekTimestamp = now
+                    cell.playerContainer.seek(to: target, exact: false)
+                }
             }
         case .ended, .cancelled, .failed:
-            cell.playerContainer.seek(to: store.scrubPreviewTime, exact: true)
+            let isCloud = store.currentVideo?.isCloud ?? false
+            if isCloud {
+                store.isBuffering = true
+                store.bufferPercent = 0
+            }
+            cell.playerContainer.seek(to: store.scrubPreviewTime, exact: !isCloud)
             store.isScrubbing = false
             Haptics.light()
         default:
@@ -320,6 +330,13 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
             cell.playerContainer.onPauseChanged = { [weak self] paused in
                 guard let self, self.store.currentIndex == indexPath.item else { return }
                 self.store.isPaused = paused
+            }
+            cell.playerContainer.onBufferingUpdate = { [weak self] isBuf, pct, speedBps, bufDur in
+                guard let self, self.store.currentIndex == indexPath.item else { return }
+                self.store.isBuffering = isBuf
+                self.store.bufferPercent = pct
+                self.store.cacheSpeedBytesPerSec = speedBps
+                self.store.bufferedDuration = bufDur
             }
         }
         return cell

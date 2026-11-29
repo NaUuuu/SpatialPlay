@@ -30,6 +30,10 @@ final class AppStore: ObservableObject {
     @Published var isPaused: Bool = false
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
+    @Published var isBuffering: Bool = false
+    @Published var bufferPercent: Int = 0
+    @Published var cacheSpeedBytesPerSec: Int64 = 0
+    @Published var bufferedDuration: Double = 0
     @Published var isSpeedBoosting: Bool = false
     @Published var isScrubbing: Bool = false
     @Published var scrubPreviewTime: Double = 0
@@ -240,7 +244,19 @@ final class AppStore: ObservableObject {
         currentTime = 0
         duration = currentVideo?.duration ?? 0
         isPaused = false
+        isBuffering = currentVideo != nil
+        bufferPercent = 0
+        cacheSpeedBytesPerSec = 0
+        bufferedDuration = 0
         feedReloadToken = UUID()
+        prefetchNextCloudVideo()
+    }
+
+    func prefetchNextCloudVideo() {
+        let nextIdx = currentIndex + 1
+        if feedVideos.indices.contains(nextIdx), feedVideos[nextIdx].isCloud {
+            api.prefetchCloudVideo(id: feedVideos[nextIdx].id)
+        }
     }
 
     func setFilter(_ filter: VideoFilter) {
@@ -262,6 +278,10 @@ final class AppStore: ObservableObject {
         currentTime = 0
         duration = currentVideo?.duration ?? 0
         isPaused = false
+        isBuffering = currentVideo != nil
+        bufferPercent = 0
+        bufferedDuration = 0
+        prefetchNextCloudVideo()
     }
 
     func markWatched(id: String, watched: Bool) {

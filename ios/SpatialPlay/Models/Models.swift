@@ -225,3 +225,12 @@ func formatSeconds(_ seconds: Double) -> String {
     }
     return String(format: "%02d:%02d", m, s)
 }
+
+func formatTransferSpeed(_ bytesPerSec: Int64) -> String {
+    guard bytesPerSec > 0 else { return "0 KB/s" }
+    let kb = Double(bytesPerSec) / 1024.0
+    if kb >= 1024.0 {
+        return String(format: "%.1f MB/s", kb / 1024.0)
+    }
+    return String(format: "%.0f KB/s", kb)
+}
