@@ -11,7 +11,6 @@ final class MPVMetalSurfaceView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
     var metalLayer: CAMetalLayer {
-        // swiftlint:disable:next force_cast
         layer as! CAMetalLayer
     }
 
@@ -38,12 +37,243 @@ final class MPVMetalSurfaceView: UIView {
     }
 }
 
-/// Unified high-performance player container:
-/// - Primary engine: `libmpv` (MPVKit) with MoltenVK + Apple VideoToolbox hardware decoding (plays MKV/MP4/MOV/AVI/FLV/TS/HEVC directly with instant seek).
-/// - Secondary engine: Apple `AVPlayer` when user explicitly enables 1080p HLS smooth transcode mode (or on Simulator).
-final class VideoSurfaceContainerView: UIView {
+#if canImport(Libmpv) && !targetEnvironment(simulator)
+/// Non-MainActor libmpv wrapper so C wakeup callbacks and deinit never violate UIView @MainActor isolation.
+private final class MPVCore: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.tiktoklan.mpv.core", qos: .userInteractive)
+    private var mpv: OpaquePointer?
+    private var destroyed: Bool = false
+    private var active: Bool = false
+    private var cachedPosition: Double = 0
+    private var cachedDuration: Double = 0
+
     var onTimeUpdate: ((Double, Double) -> Void)?
     var onPauseChanged: ((Bool) -> Void)?
+
+    deinit {
+        if let handle = mpv {
+            mpv_set_wakeup_callback(handle, nil, nil)
+            mpv_terminate_destroy(handle)
+            mpv = nil
+        }
+    }
+
+    func load(urlString: String, metalLayerBitPattern: Int64, active: Bool, muted: Bool, fillMode: VideoFillMode) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.active = active
+            if self.mpv == nil || self.destroyed {
+                self.initHandle(wid: metalLayerBitPattern)
+            }
+            guard let handle = self.mpv, !self.destroyed else { return }
+
+            var muteFlag: Int32 = muted ? 1 : 0
+            mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+
+            var pauseFlag: Int32 = active ? 0 : 1
+            mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
+
+            var panscan: Double = (fillMode == .fill) ? 1.0 : 0.0
+            mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
+
+            self.cachedPosition = 0
+            self.cachedDuration = 0
+            self.sendCommand(handle, ["loadfile", urlString, "replace"])
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.active = false
+            self.sendCommand(handle, ["stop"])
+        }
+    }
+
+    func setActive(_ isActive: Bool, muted: Bool, rate: Double) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.active = isActive
+            var pauseFlag: Int32 = isActive ? 0 : 1
+            mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
+            if isActive {
+                var muteFlag: Int32 = muted ? 1 : 0
+                mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+                var spd = rate
+                mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &spd)
+            }
+        }
+    }
+
+    func togglePlayPause() -> Bool {
+        var nowPaused = false
+        queue.sync {
+            guard let handle = self.mpv, !self.destroyed else { return }
+            var paused: Int32 = 0
+            mpv_get_property(handle, "pause", MPV_FORMAT_FLAG, &paused)
+            var next: Int32 = paused == 0 ? 1 : 0
+            mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &next)
+            nowPaused = (next != 0)
+        }
+        return nowPaused
+    }
+
+    func setMuted(_ muted: Bool) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            var flag: Int32 = muted ? 1 : 0
+            mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
+        }
+    }
+
+    func setPlaybackRate(_ rate: Double) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            var spd = rate
+            mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &spd)
+        }
+    }
+
+    func setFillMode(_ mode: VideoFillMode) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            var panscan: Double = (mode == .fill) ? 1.0 : 0.0
+            mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
+        }
+    }
+
+    func seek(to seconds: Double, exact: Bool) {
+        let clamped = max(0, seconds)
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            let mode = exact ? "absolute+exact" : "absolute+keyframes"
+            self.sendCommand(handle, ["seek", String(format: "%.3f", clamped), mode])
+        }
+    }
+
+    func teardown() {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv else { return }
+            self.destroyed = true
+            self.mpv = nil
+            mpv_set_wakeup_callback(handle, nil, nil)
+            mpv_terminate_destroy(handle)
+        }
+    }
+
+    private func initHandle(wid: Int64) {
+        guard let handle = mpv_create() else { return }
+
+        var widCopy = wid
+        mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widCopy)
+
+        mpv_set_option_string(handle, "vo", "gpu-next")
+        mpv_set_option_string(handle, "gpu-api", "vulkan")
+        mpv_set_option_string(handle, "gpu-context", "moltenvk")
+        mpv_set_option_string(handle, "hwdec", "videotoolbox")
+        mpv_set_option_string(handle, "hwdec-codecs", "all")
+
+        mpv_set_option_string(handle, "loop-file", "inf")
+        mpv_set_option_string(handle, "keep-open", "yes")
+        mpv_set_option_string(handle, "cache", "yes")
+        mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
+        mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+        mpv_set_option_string(handle, "network-timeout", "20")
+        mpv_set_option_string(handle, "video-sync", "audio")
+        mpv_set_option_string(handle, "hr-seek", "yes")
+        mpv_set_option_string(handle, "ytdl", "no")
+
+        guard mpv_initialize(handle) >= 0 else {
+            mpv_destroy(handle)
+            return
+        }
+
+        mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
+
+        self.mpv = handle
+        self.destroyed = false
+
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        mpv_set_wakeup_callback(handle, { ctxPtr in
+            guard let ctxPtr else { return }
+            let core = Unmanaged<MPVCore>.fromOpaque(ctxPtr).takeUnretainedValue()
+            core.drainEvents()
+        }, ctx)
+    }
+
+    func drainEvents() {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            while true {
+                guard let eventPtr = mpv_wait_event(handle, 0) else { break }
+                let event = eventPtr.pointee
+                if event.event_id == MPV_EVENT_NONE { break }
+                if event.event_id == MPV_EVENT_PROPERTY_CHANGE, let dataPtr = event.data {
+                    let prop = dataPtr.assumingMemoryBound(to: mpv_event_property.self).pointee
+                    if prop.format == MPV_FORMAT_DOUBLE, let valPtr = prop.data {
+                        let val = valPtr.assumingMemoryBound(to: Double.self).pointee
+                        if event.reply_userdata == 1 {
+                            self.cachedPosition = val
+                        } else if event.reply_userdata == 2 {
+                            self.cachedDuration = val
+                        }
+                        if self.active {
+                            let pos = self.cachedPosition
+                            let dur = self.cachedDuration
+                            let cb = self.onTimeUpdate
+                            DispatchQueue.main.async {
+                                cb?(pos, dur)
+                            }
+                        }
+                    } else if prop.format == MPV_FORMAT_FLAG, event.reply_userdata == 3, let valPtr = prop.data {
+                        let paused = valPtr.assumingMemoryBound(to: Int32.self).pointee != 0
+                        if self.active {
+                            let cb = self.onPauseChanged
+                            DispatchQueue.main.async {
+                                cb?(paused)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendCommand(_ handle: OpaquePointer, _ args: [String]) {
+        var cArgs: [UnsafePointer<CChar>?] = args.map { UnsafePointer(strdup($0)) }
+        cArgs.append(nil)
+        defer {
+            for ptr in cArgs {
+                if let ptr {
+                    free(UnsafeMutablePointer(mutating: ptr))
+                }
+            }
+        }
+        _ = mpv_command(handle, &cArgs)
+    }
+}
+#endif
+
+/// Unified high-performance player container:
+/// - Primary engine: `libmpv` (MPVKit) with MoltenVK + Apple VideoToolbox hardware decoding.
+/// - Secondary engine: Apple `AVPlayer` for 1080p HLS smooth transcode mode (or Simulator).
+final class VideoSurfaceContainerView: UIView {
+    var onTimeUpdate: ((Double, Double) -> Void)? {
+        didSet {
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            mpvCore.onTimeUpdate = onTimeUpdate
+            #endif
+        }
+    }
+    var onPauseChanged: ((Bool) -> Void)? {
+        didSet {
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            mpvCore.onPauseChanged = onPauseChanged
+            #endif
+        }
+    }
 
     private var currentURL: URL?
     private var usingAVPlayer: Bool = false
@@ -52,20 +282,14 @@ final class VideoSurfaceContainerView: UIView {
     private var desiredRate: Double = 1.0
     private var desiredFillMode: VideoFillMode = .fit
 
-    // MARK: - AVPlayer (HLS smooth mode / Simulator fallback)
     private var avPlayer: AVPlayer?
     private var avPlayerLayer: AVPlayerLayer?
     private var avTimeObserver: Any?
     private var avEndObserver: NSObjectProtocol?
 
-    // MARK: - libmpv (Primary Hardware Engine)
     #if canImport(Libmpv) && !targetEnvironment(simulator)
     private let metalView = MPVMetalSurfaceView()
-    private let mpvQueue = DispatchQueue(label: "com.tiktoklan.mpv.slot", qos: .userInteractive)
-    private var mpv: OpaquePointer?
-    private var cachedDuration: Double = 0
-    private var cachedPosition: Double = 0
-    private var isMpvDestroyed: Bool = false
+    private let mpvCore = MPVCore()
     #endif
 
     override init(frame: CGRect) {
@@ -92,10 +316,6 @@ final class VideoSurfaceContainerView: UIView {
         #endif
     }
 
-    deinit {
-        teardownAll()
-    }
-
     func load(url: URL, useHLSFallback: Bool, active: Bool, muted: Bool, fillMode: VideoFillMode) {
         desiredMuted = muted
         desiredFillMode = fillMode
@@ -118,11 +338,18 @@ final class VideoSurfaceContainerView: UIView {
         usingAVPlayer = shouldUseAV
 
         if shouldUseAV {
-            teardownMPV()
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            mpvCore.teardown()
+            metalView.isHidden = true
+            #endif
             loadWithAVPlayer(url: url)
         } else {
             teardownAVPlayer()
-            loadWithMPV(url: url)
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            metalView.isHidden = false
+            let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(metalView.metalLayer).toOpaque()))
+            mpvCore.load(urlString: url.absoluteString, metalLayerBitPattern: wid, active: active, muted: muted, fillMode: fillMode)
+            #endif
         }
     }
 
@@ -131,10 +358,7 @@ final class VideoSurfaceContainerView: UIView {
         isActiveSlot = false
         teardownAVPlayer()
         #if canImport(Libmpv) && !targetEnvironment(simulator)
-        mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv, !self.isMpvDestroyed else { return }
-            self.mpvCommand(mpv, ["stop"])
-        }
+        mpvCore.stop()
         #endif
     }
 
@@ -150,17 +374,7 @@ final class VideoSurfaceContainerView: UIView {
             }
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvQueue.async { [weak self] in
-                guard let self, let mpv = self.mpv, !self.isMpvDestroyed else { return }
-                var flag: Int32 = active ? 0 : 1
-                mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &flag)
-                if active {
-                    var muteFlag: Int32 = self.desiredMuted ? 1 : 0
-                    mpv_set_property(mpv, "mute", MPV_FORMAT_FLAG, &muteFlag)
-                    var spd = self.desiredRate
-                    mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &spd)
-                }
-            }
+            mpvCore.setActive(active, muted: desiredMuted, rate: desiredRate)
             #endif
         }
     }
@@ -179,17 +393,9 @@ final class VideoSurfaceContainerView: UIView {
             }
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            var nowPaused = false
-            mpvQueue.sync {
-                guard let mpv = self.mpv, !self.isMpvDestroyed else { return }
-                var paused: Int32 = 0
-                mpv_get_property(mpv, "pause", MPV_FORMAT_FLAG, &paused)
-                var next: Int32 = paused == 0 ? 1 : 0
-                mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &next)
-                nowPaused = (next != 0)
-            }
-            onPauseChanged?(nowPaused)
-            return nowPaused
+            let paused = mpvCore.togglePlayPause()
+            onPauseChanged?(paused)
+            return paused
             #else
             return false
             #endif
@@ -202,11 +408,7 @@ final class VideoSurfaceContainerView: UIView {
             avPlayer?.isMuted = muted
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvQueue.async { [weak self] in
-                guard let self, let mpv = self.mpv, !self.isMpvDestroyed else { return }
-                var flag: Int32 = muted ? 1 : 0
-                mpv_set_property(mpv, "mute", MPV_FORMAT_FLAG, &flag)
-            }
+            mpvCore.setMuted(muted)
             #endif
         }
     }
@@ -219,11 +421,7 @@ final class VideoSurfaceContainerView: UIView {
             }
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvQueue.async { [weak self] in
-                guard let self, let mpv = self.mpv, !self.isMpvDestroyed else { return }
-                var spd = rate
-                mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &spd)
-            }
+            mpvCore.setPlaybackRate(rate)
             #endif
         }
     }
@@ -234,11 +432,7 @@ final class VideoSurfaceContainerView: UIView {
             avPlayerLayer?.videoGravity = (mode == .fill) ? .resizeAspectFill : .resizeAspect
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvQueue.async { [weak self] in
-                guard let self, let mpv = self.mpv, !self.isMpvDestroyed else { return }
-                var panscan: Double = (mode == .fill) ? 1.0 : 0.0
-                mpv_set_property(mpv, "panscan", MPV_FORMAT_DOUBLE, &panscan)
-            }
+            mpvCore.setFillMode(mode)
             #endif
         }
     }
@@ -251,27 +445,13 @@ final class VideoSurfaceContainerView: UIView {
             avPlayer?.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol)
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvQueue.async { [weak self] in
-                guard let self, let mpv = self.mpv, !self.isMpvDestroyed else { return }
-                let mode = exact ? "absolute+exact" : "absolute+keyframes"
-                self.mpvCommand(mpv, ["seek", String(format: "%.3f", clamped), mode])
-            }
+            mpvCore.seek(to: clamped, exact: exact)
             #endif
         }
     }
 
-    func teardownAll() {
-        teardownAVPlayer()
-        teardownMPV()
-    }
-
-    // MARK: - Private AVPlayer Implementation
-
     private func loadWithAVPlayer(url: URL) {
         teardownAVPlayer()
-        #if canImport(Libmpv) && !targetEnvironment(simulator)
-        metalView.isHidden = true
-        #endif
 
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = 12
@@ -329,145 +509,4 @@ final class VideoSurfaceContainerView: UIView {
         avPlayerLayer?.removeFromSuperlayer()
         avPlayerLayer = nil
     }
-
-    // MARK: - Private libmpv Implementation
-
-    private func loadWithMPV(url: URL) {
-        #if canImport(Libmpv) && !targetEnvironment(simulator)
-        metalView.isHidden = false
-        let layerPtr = Unmanaged.passUnretained(metalView.metalLayer).toOpaque()
-        let urlStr = url.absoluteString
-        let startActive = isActiveSlot
-        let startMuted = desiredMuted
-        let startFill = desiredFillMode
-
-        mpvQueue.async { [weak self] in
-            guard let self else { return }
-            if self.mpv == nil || self.isMpvDestroyed {
-                self.initMPVOnQueue(metalLayerPtr: layerPtr)
-            }
-            guard let mpv = self.mpv, !self.isMpvDestroyed else { return }
-
-            var muteFlag: Int32 = startMuted ? 1 : 0
-            mpv_set_property(mpv, "mute", MPV_FORMAT_FLAG, &muteFlag)
-
-            var pauseFlag: Int32 = startActive ? 0 : 1
-            mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag)
-
-            var panscan: Double = (startFill == .fill) ? 1.0 : 0.0
-            mpv_set_property(mpv, "panscan", MPV_FORMAT_DOUBLE, &panscan)
-
-            self.cachedPosition = 0
-            self.cachedDuration = 0
-            self.mpvCommand(mpv, ["loadfile", urlStr, "replace"])
-        }
-        #endif
-    }
-
-    private func teardownMPV() {
-        #if canImport(Libmpv) && !targetEnvironment(simulator)
-        mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv else { return }
-            self.isMpvDestroyed = true
-            self.mpv = nil
-            mpv_set_wakeup_callback(mpv, nil, nil)
-            mpv_terminate_destroy(mpv)
-        }
-        #endif
-    }
-
-    #if canImport(Libmpv) && !targetEnvironment(simulator)
-    private func initMPVOnQueue(metalLayerPtr: UnsafeMutableRawPointer) {
-        guard let handle = mpv_create() else { return }
-
-        var wid = Int64(Int(bitPattern: metalLayerPtr))
-        mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
-
-        // Apple Metal via MoltenVK + VideoToolbox Hardware Decoding
-        mpv_set_option_string(handle, "vo", "gpu-next")
-        mpv_set_option_string(handle, "gpu-api", "vulkan")
-        mpv_set_option_string(handle, "gpu-context", "moltenvk")
-        mpv_set_option_string(handle, "hwdec", "videotoolbox")
-        mpv_set_option_string(handle, "hwdec-codecs", "all")
-
-        // Smooth LAN / Rclone streaming & instant looping
-        mpv_set_option_string(handle, "loop-file", "inf")
-        mpv_set_option_string(handle, "keep-open", "yes")
-        mpv_set_option_string(handle, "cache", "yes")
-        mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
-        mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
-        mpv_set_option_string(handle, "network-timeout", "20")
-        mpv_set_option_string(handle, "video-sync", "audio")
-        mpv_set_option_string(handle, "hr-seek", "yes")
-        mpv_set_option_string(handle, "ytdl", "no")
-
-        guard mpv_initialize(handle) >= 0 else {
-            mpv_destroy(handle)
-            return
-        }
-
-        mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
-        mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
-        mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
-
-        self.mpv = handle
-        self.isMpvDestroyed = false
-
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
-        mpv_set_wakeup_callback(handle, { ctxPtr in
-            guard let ctxPtr else { return }
-            let view = Unmanaged<VideoSurfaceContainerView>.fromOpaque(ctxPtr).takeUnretainedValue()
-            view.drainMPVEvents()
-        }, ctx)
-    }
-
-    private func drainMPVEvents() {
-        mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv, !self.isMpvDestroyed else { return }
-            while true {
-                guard let eventPtr = mpv_wait_event(mpv, 0) else { break }
-                let event = eventPtr.pointee
-                if event.event_id == MPV_EVENT_NONE { break }
-                if event.event_id == MPV_EVENT_PROPERTY_CHANGE, let dataPtr = event.data {
-                    let prop = dataPtr.assumingMemoryBound(to: mpv_event_property.self).pointee
-                    if prop.format == MPV_FORMAT_DOUBLE, let valPtr = prop.data {
-                        let val = valPtr.assumingMemoryBound(to: Double.self).pointee
-                        if event.reply_userdata == 1 {
-                            self.cachedPosition = val
-                        } else if event.reply_userdata == 2 {
-                            self.cachedDuration = val
-                        }
-                        if self.isActiveSlot {
-                            let pos = self.cachedPosition
-                            let dur = self.cachedDuration
-                            DispatchQueue.main.async { [weak self] in
-                                self?.onTimeUpdate?(pos, dur)
-                            }
-                        }
-                    } else if prop.format == MPV_FORMAT_FLAG, event.reply_userdata == 3, let valPtr = prop.data {
-                        let paused = valPtr.assumingMemoryBound(to: Int32.self).pointee != 0
-                        if self.isActiveSlot {
-                            DispatchQueue.main.async { [weak self] in
-                                self?.onPauseChanged?(paused)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func mpvCommand(_ handle: OpaquePointer, _ args: [String]) {
-        var cArgs: [UnsafePointer<CChar>?] = args.map { UnsafePointer(strdup($0)) }
-        cArgs.append(nil)
-        defer {
-            for ptr in cArgs {
-                if let ptr {
-                    free(UnsafeMutablePointer(mutating: ptr))
-                }
-            }
-        }
-        _ = mpv_command(handle, &cArgs)
-    }
-    #endif
 }

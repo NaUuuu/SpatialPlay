@@ -44,7 +44,9 @@ jobs:
       - name: Build Unsigned iOS App (arm64)
         working-directory: ios
         run: |
-          xcodebuild build \
+          set -o pipefail
+          mkdir -p build
+          if ! xcodebuild build \
             -project SpatialPlay.xcodeproj \
             -scheme SpatialPlay \
             -configuration Release \
@@ -56,14 +58,20 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
+            AD_HOC_CODE_SIGNING_ALLOWED=YES 2>&1 | tee build/xcodebuild.log; then
+            echo "=== COMPILER ERRORS ==="
+            grep -E "error:|fatal error:|Undefined symbols|ld: " build/xcodebuild.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Package Unsigned IPA
         working-directory: ios
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SpatialPlay.app"
           if [ ! -d "$APP_PATH" ]; then
-            echo "ERROR: SpatialPlay.app not found at $APP_PATH"
+            echo "::error::SpatialPlay.app not found at $APP_PATH"
             find build/DerivedData -maxdepth 5
             exit 1
           fi

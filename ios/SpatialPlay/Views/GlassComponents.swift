@@ -18,11 +18,12 @@ struct LiquidGlassStyle: ViewModifier {
     var tint: Color = .white.opacity(0.12)
     var borderOpacity: Double = 0.28
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             content
-                .glassEffect(.regular.tint(tint), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .glassEffect(.regular.tint(tint), in: .rect(cornerRadius: cornerRadius))
         } else {
             fallbackGlass(content)
         }
