@@ -11,151 +11,158 @@ struct MainFeedView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            let isLandscapeLayout = geo.size.width > geo.size.height
 
-            // Native UIKit TikTok-Physics Paging Feed + MPVKit Video Engine
-            if !store.feedVideos.isEmpty {
-                FeedPagerView(
-                    onDoubleTapHeart: { pt in
-                        spawnHeart(at: pt)
-                    },
-                    onAnyTouchInLandscape: {
-                        bumpLandscapeHUD()
-                    }
-                )
-                .ignoresSafeArea()
-            } else {
-                emptyStateView
-            }
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-            // Subtle Cinematic Top/Bottom Vignettes
-            if !shouldHideHUD {
-                VStack {
-                    LinearGradient(colors: [.black.opacity(0.50), .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 110)
-                    Spacer()
-                    LinearGradient(colors: [.clear, .black.opacity(0.66)], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 170)
+                // Native UIKit TikTok-Physics Paging Feed + MPVKit Video Engine
+                if !store.feedVideos.isEmpty {
+                    FeedPagerView(
+                        onDoubleTapHeart: { pt in
+                            spawnHeart(at: pt)
+                        },
+                        onAnyTouchInLandscape: {
+                            bumpLandscapeHUD()
+                        }
+                    )
+                    .ignoresSafeArea()
+                } else {
+                    emptyStateView
                 }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
 
-            // Double-tap Heart Bursts
-            ForEach(heartBursts) { burst in
-                HeartBurstView(point: burst.point)
-            }
-
-            // Center Pause Glyph
-            if store.isPaused && !store.feedVideos.isEmpty {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 32, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(width: 72, height: 72)
-                    .liquidGlass(cornerRadius: 36, tint: .white.opacity(0.14))
+                // Subtle Cinematic Top/Bottom Vignettes
+                if !shouldHideHUD {
+                    VStack {
+                        LinearGradient(colors: [.black.opacity(0.46), .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: isLandscapeLayout ? 76 : 110)
+                        Spacer()
+                        LinearGradient(colors: [.clear, .black.opacity(0.64)], startPoint: .top, endPoint: .bottom)
+                            .frame(height: isLandscapeLayout ? 110 : 168)
+                    }
+                    .ignoresSafeArea()
                     .allowsHitTesting(false)
-                    .transition(.scale(scale: 0.82).combined(with: .opacity))
-            }
-
-            // Minimalist Main HUD
-            if !shouldHideHUD {
-                VStack(spacing: 0) {
-                    topBar
-                        .padding(.top, 6)
-                        .padding(.horizontal, 14)
-
-                    Spacer()
-
-                    HStack(alignment: .bottom, spacing: 12) {
-                        if store.handMode == .left {
-                            sideRail
-                            Spacer(minLength: 8)
-                            bottomMetaBlock(alignment: .trailing)
-                        } else {
-                            bottomMetaBlock(alignment: .leading)
-                            Spacer(minLength: 8)
-                            sideRail
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
-
-                    hairlineScrubber
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 6)
+                    .transition(.opacity)
                 }
-                .transition(.opacity)
-            } else if store.isCleanMode {
-                // Single subtle restore button when in Pure Clean Mode
-                VStack {
-                    Spacer()
-                    HStack {
-                        if store.handMode == .right { Spacer() }
-                        Button {
-                            Haptics.light()
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                store.isCleanMode = false
+
+                // Double-tap Heart Bursts
+                ForEach(heartBursts) { burst in
+                    HeartBurstView(point: burst.point)
+                }
+
+                // Center Pause Glyph
+                if store.isPaused && !store.feedVideos.isEmpty {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 32, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 72, height: 72)
+                        .liquidGlass(cornerRadius: 36, tint: .white.opacity(0.14))
+                        .allowsHitTesting(false)
+                        .transition(.scale(scale: 0.82).combined(with: .opacity))
+                }
+
+                // Minimalist Main HUD (Generous hit targets so taps NEVER fall through to video)
+                if !shouldHideHUD {
+                    VStack(spacing: 0) {
+                        topBar(compact: isLandscapeLayout)
+                            .padding(.top, isLandscapeLayout ? 4 : 6)
+                            .padding(.horizontal, isLandscapeLayout ? 20 : 14)
+
+                        Spacer(minLength: 4)
+
+                        HStack(alignment: .bottom, spacing: 12) {
+                            if store.handMode == .left {
+                                sideRail(compact: isLandscapeLayout)
+                                Spacer(minLength: 8)
+                                bottomMetaBlock(alignment: .trailing)
+                            } else {
+                                bottomMetaBlock(alignment: .leading)
+                                Spacer(minLength: 8)
+                                sideRail(compact: isLandscapeLayout)
                             }
-                        } label: {
-                            Image(systemName: "eye")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.8))
-                                .frame(width: 40, height: 40)
-                                .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.10))
                         }
-                        .opacity(0.48)
-                        if store.handMode == .left { Spacer() }
+                        .padding(.horizontal, isLandscapeLayout ? 22 : 14)
+                        .padding(.bottom, isLandscapeLayout ? 10 : 16)
+
+                        hairlineScrubber
+                            .padding(.horizontal, isLandscapeLayout ? 22 : 14)
+                            .padding(.bottom, isLandscapeLayout ? 4 : 6)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 34)
-                }
-            }
-
-            // Floating Status Capsules (Speed Boost, Scrub Bubble, Toast)
-            VStack {
-                if store.isSpeedBoosting {
-                    HStack(spacing: 6) {
-                        Image(systemName: "forward.fill")
-                            .font(.system(size: 12, weight: .bold))
-                        Text(String(format: "%.1fx 快进中", store.longPressSpeed))
-                            .font(.system(size: 13, weight: .bold))
+                    .transition(.opacity)
+                } else if store.isCleanMode {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            if store.handMode == .right { Spacer() }
+                            Button {
+                                Haptics.light()
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    store.isCleanMode = false
+                                }
+                            } label: {
+                                Image(systemName: "eye")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .frame(width: 44, height: 44)
+                                    .liquidGlass(cornerRadius: 22, tint: .white.opacity(0.12))
+                                    .frame(width: 56, height: 56)
+                                    .background(Color.black.opacity(0.001))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(0.55)
+                            if store.handMode == .left { Spacer() }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 30)
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .liquidGlass(cornerRadius: 999, tint: .cyan.opacity(0.22))
-                    .padding(.top, 56)
-                    .transition(.scale(scale: 0.9).combined(with: .opacity))
-                } else if let toast = store.toastMessage {
-                    Text(toast)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.14))
-                        .padding(.top, 56)
-                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
-                Spacer()
-
-                if store.isScrubbing {
-                    let sign = store.scrubDeltaSec >= 0 ? "+" : ""
-                    Text("\(formatSeconds(store.scrubPreviewTime)) / \(formatSeconds(store.duration))  (\(sign)\(Int(store.scrubDeltaSec))s)")
-                        .font(.system(size: 17, weight: .bold, design: .rounded))
-                        .monospacedDigit()
+                // Floating Status Capsules (Speed Boost, Scrub Bubble, Toast)
+                VStack {
+                    if store.isSpeedBoosting {
+                        HStack(spacing: 6) {
+                            Image(systemName: "forward.fill")
+                                .font(.system(size: 12, weight: .bold))
+                            Text(String(format: "%.1fx 快进中", store.longPressSpeed))
+                                .font(.system(size: 13, weight: .bold))
+                        }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.16))
-                        .padding(.bottom, 92)
-                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .liquidGlass(cornerRadius: 999, tint: .cyan.opacity(0.22))
+                        .padding(.top, isLandscapeLayout ? 48 : 56)
+                        .transition(.scale(scale: 0.9).combined(with: .opacity))
+                    } else if let toast = store.toastMessage {
+                        Text(toast)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.14))
+                            .padding(.top, isLandscapeLayout ? 48 : 56)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    Spacer()
+
+                    if store.isScrubbing {
+                        let sign = store.scrubDeltaSec >= 0 ? "+" : ""
+                        Text("\(formatSeconds(store.scrubPreviewTime)) / \(formatSeconds(store.duration))  (\(sign)\(Int(store.scrubDeltaSec))s)")
+                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.16))
+                            .padding(.bottom, isLandscapeLayout ? 60 : 92)
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    }
                 }
+                .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
         }
         .onChange(of: store.isLandscapeMode) { landscape in
             if landscape {
@@ -182,27 +189,30 @@ struct MainFeedView: View {
 
     // MARK: - Top Minimalist Bar (Only 2 Elements)
 
-    private var topBar: some View {
+    private func topBar(compact: Bool) -> some View {
         ZStack {
             HStack(spacing: 2) {
                 ForEach([VideoFilter.unwatched, .favorite, .all]) { f in
                     Button {
+                        bumpLandscapeHUD()
                         store.setFilter(f)
                     } label: {
                         Text(f.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(store.currentFilter == f ? .white : .white.opacity(0.65))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                            .foregroundStyle(store.currentFilter == f ? .white : .white.opacity(0.68))
+                            .padding(.horizontal, compact ? 12 : 15)
+                            .padding(.vertical, compact ? 6 : 8)
                             .background(
                                 Capsule()
                                     .fill(
                                         store.currentFilter == f
                                         ? (f == .favorite ? Color(red: 1.0, green: 0.22, blue: 0.37).opacity(0.55) : Color.white.opacity(0.24))
-                                        : Color.clear
+                                        : Color.black.opacity(0.001)
                                     )
                             )
+                            .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(3)
@@ -211,16 +221,17 @@ struct MainFeedView: View {
             HStack {
                 if store.handMode == .right { Spacer() }
                 Button {
+                    bumpLandscapeHUD()
                     Haptics.light()
                     store.activeSheetTab = .sources
                     store.showControlSheet = true
                 } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "externaldrive.connected.to.line.below")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .liquidGlass(cornerRadius: 18, tint: .white.opacity(0.10))
+                            .frame(width: 40, height: 40)
+                            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.12))
 
                         let cnt = store.cleanableWatchedVideos.count
                         if cnt > 0 {
@@ -233,23 +244,29 @@ struct MainFeedView: View {
                                 .offset(x: 4, y: -4)
                         }
                     }
+                    .frame(width: 50, height: 46)
+                    .background(Color.black.opacity(0.001))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 if store.handMode == .left { Spacer() }
             }
         }
     }
 
-    // MARK: - Minimalist 4-Glyph Side Rail
+    // MARK: - Minimalist 4-Glyph Side Rail (Adaptive & Large Solid Hit Targets)
 
-    private var sideRail: some View {
+    private func sideRail(compact: Bool) -> some View {
         let isFav = store.currentVideo?.favorite ?? false
-        return VStack(spacing: 18) {
+        return VStack(spacing: compact ? 6 : 14) {
             railButton(
                 icon: isFav ? "heart.fill" : "heart",
                 label: isFav ? "已收藏" : "收藏",
                 tint: isFav ? Color(red: 1.0, green: 0.22, blue: 0.37) : .white,
-                activeTint: isFav ? Color(red: 1.0, green: 0.22, blue: 0.37).opacity(0.32) : .white.opacity(0.08)
+                activeTint: isFav ? Color(red: 1.0, green: 0.22, blue: 0.37).opacity(0.32) : .white.opacity(0.10),
+                compact: compact
             ) {
+                bumpLandscapeHUD()
                 store.toggleCurrentFavorite()
             }
 
@@ -257,8 +274,10 @@ struct MainFeedView: View {
                 icon: store.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                 label: store.isMuted ? "静音" : "有声",
                 tint: store.isMuted ? .yellow : .white,
-                activeTint: store.isMuted ? .orange.opacity(0.22) : .white.opacity(0.08)
+                activeTint: store.isMuted ? .orange.opacity(0.24) : .white.opacity(0.10),
+                compact: compact
             ) {
+                bumpLandscapeHUD()
                 Haptics.light()
                 store.isMuted.toggle()
             }
@@ -267,7 +286,8 @@ struct MainFeedView: View {
                 icon: store.isLandscapeMode ? "rectangle.portrait" : "rectangle.landscape.rotate",
                 label: store.isLandscapeMode ? "竖屏" : "横屏",
                 tint: .white,
-                activeTint: store.isLandscapeMode ? .cyan.opacity(0.26) : .white.opacity(0.08)
+                activeTint: store.isLandscapeMode ? .cyan.opacity(0.28) : .white.opacity(0.10),
+                compact: compact
             ) {
                 store.toggleLandscape()
             }
@@ -276,13 +296,18 @@ struct MainFeedView: View {
                 icon: "ellipsis",
                 label: "更多",
                 tint: .white,
-                activeTint: .white.opacity(0.08)
+                activeTint: .white.opacity(0.12),
+                compact: compact
             ) {
+                landscapeFadeTask?.cancel()
                 Haptics.light()
                 store.activeSheetTab = .controls
                 store.showControlSheet = true
             }
         }
+        // Solid hit-test backing across the entire side rail column prevents accidental video pause
+        .background(Color.black.opacity(0.001))
+        .contentShape(Rectangle())
     }
 
     private func railButton(
@@ -290,22 +315,26 @@ struct MainFeedView: View {
         label: String,
         tint: Color,
         activeTint: Color,
+        compact: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 4) {
+            VStack(spacing: compact ? 2 : 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: compact ? 18 : 20, weight: .semibold))
                     .foregroundStyle(tint)
                     .shadow(color: .black.opacity(0.5), radius: 4, y: 2)
-                    .frame(width: 44, height: 44)
-                    .liquidGlass(cornerRadius: 22, tint: activeTint, borderOpacity: 0.22)
+                    .frame(width: compact ? 40 : 46, height: compact ? 40 : 46)
+                    .liquidGlass(cornerRadius: compact ? 20 : 23, tint: activeTint, borderOpacity: 0.24)
 
                 Text(label)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: compact ? 9 : 10, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.92))
                     .shadow(color: .black.opacity(0.8), radius: 3, y: 1)
             }
+            .frame(minWidth: compact ? 54 : 58, minHeight: compact ? 50 : 62)
+            .background(Color.black.opacity(0.001))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -349,9 +378,10 @@ struct MainFeedView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: alignment == .leading ? .leading : .trailing)
+        .allowsHitTesting(false)
     }
 
-    // MARK: - Hairline Interactive Scrubber
+    // MARK: - Hairline Interactive Scrubber (Minimum distance 8pt so taps on side rail never collide)
 
     private var hairlineScrubber: some View {
         GeometryReader { geo in
@@ -374,9 +404,10 @@ struct MainFeedView: View {
                 }
             }
             .frame(maxHeight: .infinity)
+            .background(Color.black.opacity(0.001))
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 8)
                     .onChanged { value in
                         guard store.duration > 0 else { return }
                         if !store.isScrubbing {
@@ -401,7 +432,7 @@ struct MainFeedView: View {
                     }
             )
         }
-        .frame(height: 22)
+        .frame(height: 18)
     }
 
     // MARK: - Empty State
@@ -473,7 +504,7 @@ struct MainFeedView: View {
             landscapeHUDVisible = true
         }
         landscapeFadeTask = Task {
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled, store.isLandscapeMode else { return }
             withAnimation(.easeInOut(duration: 0.35)) {
                 landscapeHUDVisible = false

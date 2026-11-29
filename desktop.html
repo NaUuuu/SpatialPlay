@@ -1,0 +1,965 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpatialPlay 服务端控制台</title>
+  <style>
+    :root {
+      --bg: #0c0e14;
+      --bg-sidebar: rgba(18, 21, 31, 0.92);
+      --card: rgba(255, 255, 255, 0.045);
+      --card-hover: rgba(255, 255, 255, 0.075);
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f3f5f9;
+      --text-sub: rgba(235, 240, 255, 0.58);
+      --accent: #4f9cff;
+      --accent-soft: rgba(79, 156, 255, 0.16);
+      --green: #38d996;
+      --green-soft: rgba(56, 217, 150, 0.14);
+      --danger: #ff5470;
+      --danger-soft: rgba(255, 84, 112, 0.15);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: radial-gradient(circle at 12% 10%, rgba(79,156,255,0.12), transparent 45%),
+                  radial-gradient(circle at 90% 85%, rgba(124,77,255,0.10), transparent 45%),
+                  var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+      font-size: 13px;
+      user-select: none;
+    }
+    input { user-select: text; font-family: inherit; }
+
+    .layout { display: flex; width: 100%; height: 100%; }
+
+    /* Left Fluent Sidebar */
+    .sidebar {
+      width: 214px;
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 18px 12px 14px;
+      gap: 6px;
+    }
+
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      padding: 4px 8px 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 6px;
+    }
+    .brand img {
+      width: 34px; height: 34px; border-radius: 9px;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+    }
+    .brand-title { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
+    .brand-ver { font-size: 11px; color: var(--text-sub); margin-top: 1px; }
+
+    .nav-btn {
+      display: flex; align-items: center; gap: 10px;
+      width: 100%; padding: 10px 12px;
+      border: 1px solid transparent; border-radius: 10px;
+      background: transparent; color: var(--text-sub);
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      transition: all 0.16s ease; text-align: left;
+    }
+    .nav-btn:hover { background: var(--card); color: var(--text); }
+    .nav-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(79, 156, 255, 0.34);
+      color: #fff;
+    }
+    .nav-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .status-chip {
+      display: flex; align-items: center; gap: 7px;
+      padding: 8px 10px; border-radius: 10px;
+      background: var(--green-soft); color: var(--green);
+      font-size: 11px; font-weight: 600;
+    }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+
+    /* Main Content */
+    .main {
+      flex: 1; min-width: 0; height: 100%;
+      overflow-y: auto; padding: 22px 26px 28px;
+    }
+    .main::-webkit-scrollbar { width: 6px; }
+    .main::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 99px; }
+
+    .page { display: none; flex-direction: column; gap: 16px; }
+    .page.active { display: flex; }
+
+    .page-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .page-title { font-size: 20px; font-weight: 700; }
+    .page-sub { font-size: 12px; color: var(--text-sub); margin-top: 3px; }
+
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px;
+    }
+    .stat-card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px 16px;
+    }
+    .stat-label { font-size: 11px; color: var(--text-sub); }
+    .stat-value { font-size: 24px; font-weight: 700; margin-top: 6px; }
+    .stat-value.accent { color: var(--accent); }
+    .stat-value.green { color: var(--green); }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      padding: 16px 18px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .card-title { font-size: 14px; font-weight: 700; }
+    .card-desc { font-size: 12px; color: var(--text-sub); margin-top: 2px; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 13px; border-radius: 9px;
+      border: 1px solid var(--border-strong);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text); font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: all 0.15s ease; white-space: nowrap;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.12); }
+    .btn:active { transform: scale(0.97); }
+    .btn.primary {
+      background: linear-gradient(135deg, #4f9cff, #3b7bff);
+      border-color: rgba(130, 185, 255, 0.5); color: #fff;
+    }
+    .btn.primary:hover { filter: brightness(1.08); }
+    .btn.danger {
+      background: var(--danger-soft); border-color: rgba(255, 84, 112, 0.36); color: #ff869a;
+    }
+    .btn.danger:hover { background: rgba(255, 84, 112, 0.25); }
+    .btn:disabled { opacity: 0.45; pointer-events: none; }
+
+    .row { display: flex; align-items: center; gap: 8px; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+    .field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 0; }
+    .field label { font-size: 11px; color: var(--text-sub); font-weight: 600; }
+    .input {
+      width: 100%; padding: 8px 11px; border-radius: 9px;
+      background: rgba(0, 0, 0, 0.28); border: 1px solid var(--border-strong);
+      color: #fff; font-size: 12px; outline: none; transition: border-color 0.15s ease;
+    }
+    .input:focus { border-color: var(--accent); }
+
+    .list { display: flex; flex-direction: column; gap: 8px; }
+    .item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 11px;
+      background: rgba(255, 255, 255, 0.035); border: 1px solid var(--border);
+    }
+    .item:hover { background: var(--card-hover); }
+    .item-main { flex: 1; min-width: 0; }
+    .item-title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .item-sub { font-size: 11px; color: var(--text-sub); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .tag {
+      display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 6px;
+      font-size: 10px; font-weight: 700;
+      background: rgba(255,255,255,0.09); color: var(--text-sub);
+    }
+    .tag.proxy { background: var(--green-soft); color: var(--green); }
+    .tag.cloud { background: var(--accent-soft); color: #8ec1ff; }
+
+    .browser-panel {
+      display: none; flex-direction: column; gap: 10px;
+      padding: 14px; border-radius: 13px;
+      background: rgba(0, 0, 0, 0.30); border: 1px solid rgba(79, 156, 255, 0.35);
+    }
+    .browser-panel.open { display: flex; }
+    .browser-list {
+      max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+    .progress-bar {
+      width: 100%; height: 6px; border-radius: 99px;
+      background: rgba(255,255,255,0.10); overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%; width: 0%; border-radius: 99px;
+      background: linear-gradient(90deg, #4f9cff, #38d996);
+      transition: width 0.25s ease;
+    }
+
+    .switch {
+      position: relative; width: 42px; height: 24px; border-radius: 999px;
+      background: rgba(255,255,255,0.18); border: none; cursor: pointer;
+      transition: background 0.2s ease; flex-shrink: 0;
+    }
+    .switch.on { background: var(--accent); }
+    .switch::after {
+      content: ""; position: absolute; top: 3px; left: 3px;
+      width: 18px; height: 18px; border-radius: 50%; background: #fff;
+      transition: transform 0.2s ease;
+    }
+    .switch.on::after { transform: translateX(18px); }
+
+    .addr-box {
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 14px; font-weight: 700; color: #90c4ff;
+      padding: 9px 12px; border-radius: 10px;
+      background: rgba(79, 156, 255, 0.10); border: 1px solid rgba(79, 156, 255, 0.25);
+    }
+
+    .toast {
+      position: fixed; bottom: 20px; right: 24px; z-index: 200;
+      padding: 10px 16px; border-radius: 11px;
+      background: rgba(25, 30, 44, 0.96); border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 32px rgba(0,0,0,0.55);
+      font-size: 12px; font-weight: 600; opacity: 0;
+      transform: translateY(10px); pointer-events: none; transition: all 0.22s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .empty { color: var(--text-sub); font-size: 12px; padding: 10px 2px; }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="/icon.png" alt="Logo" />
+      <div>
+        <div class="brand-title">SpatialPlay</div>
+        <div class="brand-ver" id="verText">Server v2.1.0</div>
+      </div>
+    </div>
+
+    <button class="nav-btn active" data-page="overview" onclick="switchPage('overview')">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>运行概览</span>
+    </button>
+    <button class="nav-btn" data-page="local" onclick="switchPage('local')">
+      <svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <span>本地目录</span>
+    </button>
+    <button class="nav-btn" data-page="cloud" onclick="switchPage('cloud')">
+      <svg viewBox="0 0 24 24"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+      <span>Rclone 网盘</span>
+    </button>
+    <button class="nav-btn" data-page="system" onclick="switchPage('system')">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>系统与更新</span>
+    </button>
+
+    <div class="sidebar-footer">
+      <div class="status-chip"><span class="status-dot"></span>局域网服务运行中</div>
+      <button class="btn" style="width:100%" onclick="hideToTray()">隐藏到系统托盘</button>
+    </div>
+  </aside>
+
+  <!-- Main Content -->
+  <main class="main">
+    <!-- PAGE 1: Overview -->
+    <section class="page active" id="page-overview">
+      <div class="page-header">
+        <div>
+          <div class="page-title">运行概览</div>
+          <div class="page-sub">支持 iPhone 原生 App 自动发现（Bonjour + UDP 广播）与网页 PWA 直连</div>
+        </div>
+        <button class="btn primary" onclick="rescanAll()">立即重扫本地 + 网盘</button>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-label">视频总数</div><div class="stat-value accent" id="stTotal">0</div></div>
+        <div class="stat-card"><div class="stat-label">本地硬盘</div><div class="stat-value" id="stLocal">0</div></div>
+        <div class="stat-card"><div class="stat-label">Rclone 网盘</div><div class="stat-value green" id="stCloud">0</div></div>
+        <div class="stat-card"><div class="stat-label">已看视频</div><div class="stat-value" id="stWatched">0</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">iPhone 局域网连接地址</div>
+            <div class="card-desc">原生 App 打开即自动发现；也可复制下方地址手动连接或用 Safari 打开</div>
+          </div>
+          <button class="btn" onclick="copyLanAddr()">复制地址</button>
+        </div>
+        <div class="addr-box" id="lanAddrText">http://127.0.0.1:25251</div>
+        <div class="row" style="gap:10px;flex-wrap:wrap;">
+          <span class="tag" id="tagFfmpeg">FFmpeg: 检测中</span>
+          <span class="tag" id="tagRclone">Rclone: 检测中</span>
+          <span class="tag cloud">自动发现: mDNS + UDP 25252</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PAGE 2: Local Directories -->
+    <section class="page" id="page-local">
+      <div class="page-header">
+        <div>
+          <div class="page-title">本地视频目录</div>
+          <div class="page-sub">每 3 秒自动监控新增与删除的视频文件</div>
+        </div>
+        <div class="row">
+          <button class="btn" onclick="rescanLocal()">扫描本地</button>
+          <button class="btn primary" onclick="pickLocalFolder()">浏览添加文件夹...</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <input class="input" id="localDirInput" placeholder="或手动输入 / 粘贴本地目录路径，例如 D:\Videos" />
+          <button class="btn primary" onclick="addLocalDirManual()">添加路径</button>
+        </div>
+        <div class="list" id="localDirList"></div>
+      </div>
+    </section>
+
+    <!-- PAGE 3: Rclone Cloud Drives -->
+    <section class="page" id="page-cloud">
+      <div class="page-header">
+        <div>
+          <div class="page-title">Rclone 网盘管理</div>
+          <div class="page-sub">支持导入多个 rclone.conf，每份配置可独立设置代理或直连，并按需 VFS 缓存加速拖动进度条</div>
+        </div>
+        <div class="row">
+          <button class="btn" onclick="detectConfs()">自动探测本机配置</button>
+          <button class="btn primary" onclick="rescanCloud()">刷新网盘视频</button>
+        </div>
+      </div>
+
+      <!-- Add / Edit Config -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title" id="rcFormTitle">添加 Rclone 配置</div>
+            <div class="card-desc">点击下方已保存配置可编辑代理；留空代理即为直连</div>
+          </div>
+          <button class="btn" id="rcCancelBtn" style="display:none" onclick="resetRcForm()">取消编辑</button>
+        </div>
+
+        <div id="detectedChips" class="chip-row" style="display:none"></div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label>配置名称</label>
+            <input class="input" id="rcName" placeholder="例如: 海外GDrive / 国内直连" />
+          </div>
+          <div class="field">
+            <label>专属代理（每份配置独立生效，留空=直连）</label>
+            <input class="input" id="rcProxy" placeholder="例如: http://127.0.0.1:7890 或 socks5://127.0.0.1:7890" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>rclone.conf 配置文件路径</label>
+          <div class="row">
+            <input class="input" id="rcConfPath" placeholder="请选择或输入 rclone.conf 路径" />
+            <button class="btn" onclick="pickFile('conf')">选择 .conf...</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>自定义 rclone.exe（可选，留空自动使用内置自动更新版或系统 rclone）</label>
+          <div class="row">
+            <input class="input" id="rcExePath" placeholder="留空即可（推荐）" />
+            <button class="btn" onclick="pickFile('exe')">选择 exe...</button>
+            <button class="btn primary" id="rcSaveBtn" onclick="saveRcConfig()">添加配置</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Config List + Interactive Cloud Directory Browser -->
+      <div class="card">
+        <div class="card-title">已添加的 Rclone 配置</div>
+        <div class="list" id="rcConfigList"></div>
+
+        <div class="browser-panel" id="cloudBrowser">
+          <div class="row-between">
+            <div class="card-title" id="brwTitle" style="color:#8ec1ff">浏览网盘目录</div>
+            <button class="btn" onclick="closeCloudBrowser()">收起</button>
+          </div>
+          <div class="chip-row" id="brwRemotes"></div>
+          <div class="row-between">
+            <div style="font-family:Consolas,monospace;font-size:12px;color:#bcd8ff" id="brwPath">/</div>
+            <div class="row">
+              <button class="btn" onclick="brwUp()">返回上级</button>
+              <button class="btn primary" onclick="addCurrentBrwDir()">添加当前目录到视频库</button>
+            </div>
+          </div>
+          <div class="browser-list" id="brwList"></div>
+        </div>
+      </div>
+
+      <!-- Active Cloud Sources -->
+      <div class="card">
+        <div class="card-title">已选中的网盘视频目录</div>
+        <div class="list" id="rcSourceList"></div>
+      </div>
+    </section>
+
+    <!-- PAGE 4: System & Rclone Auto-Updater -->
+    <section class="page" id="page-system">
+      <div class="page-header">
+        <div>
+          <div class="page-title">系统设置与 rclone 自动更新</div>
+          <div class="page-sub">自动下载官方最新 rclone.exe 并每 7 天定期检查更新</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">rclone.exe 自动下载与定期更新</div>
+            <div class="card-desc" id="upPathDesc">托管路径: 检测中...</div>
+          </div>
+          <div class="row">
+            <button class="btn" id="btnCheckUp" onclick="triggerRcloneUpdater('check')">检查版本</button>
+            <button class="btn primary" id="btnRunUp" onclick="triggerRcloneUpdater('update')">立即下载 / 更新</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="item">
+            <div class="item-main">
+              <div class="item-sub">当前已安装版本</div>
+              <div class="item-title" id="upCurVer" style="margin-top:3px">未安装</div>
+            </div>
+          </div>
+          <div class="item">
+            <div class="item-main">
+              <div class="item-sub">GitHub 最新版本</div>
+              <div class="item-title" id="upLatestVer" style="margin-top:3px">未检查</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="upProgressWrap" style="display:none;flex-direction:column;gap:6px;">
+          <div class="row-between">
+            <span id="upStageText" style="font-size:12px;color:#8ec1ff">准备中...</span>
+            <span id="upPctText" style="font-size:11px;color:var(--text-sub)">0%</span>
+          </div>
+          <div class="progress-bar"><div class="progress-fill" id="upFill"></div></div>
+        </div>
+        <div id="upErrText" style="display:none;font-size:12px;color:#ff869a"></div>
+
+        <div class="row-between" style="padding-top:6px;border-top:1px solid var(--border);">
+          <div>
+            <div style="font-weight:600">每 7 天自动检查并更新 rclone.exe</div>
+            <div class="card-desc">缺失时启动后也会自动下载到程序 bin 目录</div>
+          </div>
+          <button class="switch" id="swAutoUp" onclick="toggleRcloneAutoUpdate()"></button>
+        </div>
+
+        <div class="field">
+          <label>rclone 自动下载 / 更新专用代理（从 GitHub 拉取安装包时使用，留空则直连）</label>
+          <div class="row">
+            <input class="input" id="upProxyInput" placeholder="例如: http://127.0.0.1:7890" />
+            <button class="btn" onclick="saveUpdaterSettings()">保存代理</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <div class="card-title">Windows 开机自动启动</div>
+            <div class="card-desc">登录 Windows 时静默运行并驻留系统托盘</div>
+          </div>
+          <button class="switch" id="swAutorun" onclick="toggleAutorun()"></button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+  let stateData = { rootDirs: [], rcloneConfigs: [], rcloneSources: [], videos: [] };
+  let editingCfgId = '';
+  let brwCfgId = '', brwCfgName = '', brwRemote = '', brwPath = '';
+  let updaterState = null;
+  let updaterPollTimer = null;
+
+  function switchPage(page) {
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+    document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page));
+    if (page === 'system') loadUpdaterStatus();
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
+  }
+
+  function esc(s) {
+    return String(s || '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+  }
+  function escAttr(s) {
+    return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  }
+
+  async function refreshAll() {
+    try {
+      const [infoRes, vidRes, autoRes] = await Promise.all([
+        fetch('/api/info'),
+        fetch('/api/videos?quick=1&t=' + Date.now()),
+        fetch('/api/desktop/autostart')
+      ]);
+      const info = await infoRes.json();
+      const vid = await vidRes.json();
+      const auto = await autoRes.json();
+
+      stateData = vid;
+      const watchedCnt = (vid.videos || []).filter(v => v.watched).length;
+
+      document.getElementById('verText').textContent = 'Server v' + (info.version || '2.1.0');
+      document.getElementById('stTotal').textContent = info.totalVideos || 0;
+      document.getElementById('stLocal').textContent = info.localVideos || 0;
+      document.getElementById('stCloud').textContent = info.cloudVideos || 0;
+      document.getElementById('stWatched').textContent = watchedCnt;
+      document.getElementById('lanAddrText').textContent = `http://${info.ip}:${info.port}`;
+
+      const tff = document.getElementById('tagFfmpeg');
+      tff.textContent = info.hasFfmpeg ? 'FFmpeg: 已就绪' : 'FFmpeg: 未检测到';
+      tff.className = 'tag' + (info.hasFfmpeg ? ' proxy' : '');
+
+      const trc = document.getElementById('tagRclone');
+      trc.textContent = info.hasRclone ? 'Rclone: 已就绪' : 'Rclone: 待自动下载';
+      trc.className = 'tag' + (info.hasRclone ? ' proxy' : '');
+
+      document.getElementById('swAutorun').classList.toggle('on', !!auto.enabled);
+
+      renderLocalDirs();
+      renderRcloneConfigs();
+      renderRcloneSources();
+    } catch (e) {}
+  }
+
+  function copyLanAddr() {
+    const t = document.getElementById('lanAddrText').textContent;
+    navigator.clipboard?.writeText(t).then(() => showToast('已复制局域网地址'));
+  }
+
+  function renderLocalDirs() {
+    const dirs = stateData.rootDirs || [];
+    const el = document.getElementById('localDirList');
+    if (dirs.length === 0) {
+      el.innerHTML = '<div class="empty">尚未添加本地目录，点击右上角「浏览添加文件夹...」即可添加</div>';
+      return;
+    }
+    el.innerHTML = dirs.map(d => `
+      <div class="item">
+        <div class="item-main"><div class="item-title">📁 ${esc(d)}</div></div>
+        <button class="btn danger" onclick="removeLocalDir('${escAttr(d)}')">移除</button>
+      </div>
+    `).join('');
+  }
+
+  async function pickLocalFolder() {
+    const res = await fetch('/api/desktop/pick-folder', { method: 'POST' });
+    const data = await res.json();
+    if (!data.path) return;
+    await addLocalDir(data.path);
+  }
+
+  async function addLocalDirManual() {
+    const inp = document.getElementById('localDirInput');
+    const dir = inp.value.trim();
+    if (!dir) return;
+    if (await addLocalDir(dir)) inp.value = '';
+  }
+
+  async function addLocalDir(dir) {
+    const res = await fetch('/api/dirs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'add', dir })
+    });
+    const data = await res.json();
+    if (!data.ok) { showToast(data.error || '目录无效'); return false; }
+    showToast('已添加本地目录');
+    await refreshAll();
+    return true;
+  }
+
+  async function removeLocalDir(dir) {
+    await fetch('/api/dirs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', dir })
+    });
+    showToast('已移除目录');
+    await refreshAll();
+  }
+
+  // Rclone Configs
+  function renderRcloneConfigs() {
+    const cfgs = stateData.rcloneConfigs || [];
+    const el = document.getElementById('rcConfigList');
+    if (cfgs.length === 0) {
+      el.innerHTML = '<div class="empty">尚未添加 rclone.conf 配置，可在上方选择配置文件或点击「自动探测本机配置」</div>';
+      return;
+    }
+    el.innerHTML = cfgs.map(c => `
+      <div class="item">
+        <div class="item-main">
+          <div class="item-title">
+            ${esc(c.name)}
+            <span class="tag ${c.proxy ? 'proxy' : ''}">${c.proxy ? '代理: ' + esc(c.proxy) : '直连'}</span>
+          </div>
+          <div class="item-sub">${esc(c.configPath)}${c.rcloneExe ? '  ·  exe: ' + esc(c.rcloneExe) : ''}</div>
+        </div>
+        <div class="row">
+          <button class="btn primary" onclick="openCloudBrowser('${c.id}')">浏览选目录</button>
+          <button class="btn" onclick="editRcConfig('${c.id}')">编辑代理</button>
+          <button class="btn danger" onclick="deleteRcConfig('${c.id}')">删除</button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function renderRcloneSources() {
+    const srcs = stateData.rcloneSources || [];
+    const cfgMap = {};
+    (stateData.rcloneConfigs || []).forEach(c => cfgMap[c.id] = c);
+    const el = document.getElementById('rcSourceList');
+    if (srcs.length === 0) {
+      el.innerHTML = '<div class="empty">尚未选择网盘视频目录，请在上方配置点击「浏览选目录」</div>';
+      return;
+    }
+    el.innerHTML = srcs.map(s => {
+      const cfg = cfgMap[s.configId];
+      return `
+      <div class="item">
+        <div class="item-main">
+          <div class="item-title">
+            ☁️ ${esc(s.label)}
+            <span class="tag ${cfg && cfg.proxy ? 'proxy' : ''}">${cfg && cfg.proxy ? esc(cfg.proxy) : '直连'}</span>
+          </div>
+          <div class="item-sub">${esc(s.remote)}:/${esc(s.remotePath || '')}</div>
+        </div>
+        <button class="btn danger" onclick="removeCloudSource('${s.id}')">移除</button>
+      </div>`;
+    }).join('');
+  }
+
+  async function pickFile(kind) {
+    const res = await fetch('/api/desktop/pick-file', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind })
+    });
+    const data = await res.json();
+    if (!data.path) return;
+    if (kind === 'conf') {
+      document.getElementById('rcConfPath').value = data.path;
+      if (!document.getElementById('rcName').value.trim()) {
+        document.getElementById('rcName').value = data.path.split('\\').pop().replace(/\.conf$/i, '');
+      }
+    } else {
+      document.getElementById('rcExePath').value = data.path;
+    }
+  }
+
+  async function detectConfs() {
+    const res = await fetch('/api/rclone/detect');
+    const data = await res.json();
+    const box = document.getElementById('detectedChips');
+    if (data.detectedConfs && data.detectedConfs.length > 0) {
+      box.style.display = 'flex';
+      box.innerHTML = '<span style="font-size:11px;color:var(--text-sub);align-self:center;">探测到配置:</span>' +
+        data.detectedConfs.map(p => `<button class="btn" onclick="fillConf('${escAttr(p)}')">${esc(p.split('\\').pop())}</button>`).join('');
+    } else {
+      showToast('未自动探测到 .conf 文件，请点击「选择 .conf...」手动选取');
+    }
+  }
+
+  function fillConf(p) {
+    document.getElementById('rcConfPath').value = p;
+    if (!document.getElementById('rcName').value.trim()) {
+      document.getElementById('rcName').value = p.split('\\').pop().replace(/\.conf$/i, '');
+    }
+  }
+
+  function editRcConfig(id) {
+    const c = (stateData.rcloneConfigs || []).find(x => x.id === id);
+    if (!c) return;
+    editingCfgId = c.id;
+    document.getElementById('rcName').value = c.name;
+    document.getElementById('rcProxy').value = c.proxy || '';
+    document.getElementById('rcConfPath').value = c.configPath;
+    document.getElementById('rcExePath').value = c.rcloneExe || '';
+    document.getElementById('rcFormTitle').textContent = '编辑 Rclone 配置: ' + c.name;
+    document.getElementById('rcSaveBtn').textContent = '保存修改';
+    document.getElementById('rcCancelBtn').style.display = 'inline-flex';
+  }
+
+  function resetRcForm() {
+    editingCfgId = '';
+    document.getElementById('rcName').value = '';
+    document.getElementById('rcProxy').value = '';
+    document.getElementById('rcConfPath').value = '';
+    document.getElementById('rcExePath').value = '';
+    document.getElementById('rcFormTitle').textContent = '添加 Rclone 配置';
+    document.getElementById('rcSaveBtn').textContent = '添加配置';
+    document.getElementById('rcCancelBtn').style.display = 'none';
+  }
+
+  async function saveRcConfig() {
+    const payload = {
+      action: editingCfgId ? 'update' : 'add',
+      id: editingCfgId,
+      name: document.getElementById('rcName').value.trim(),
+      proxy: document.getElementById('rcProxy').value.trim(),
+      configPath: document.getElementById('rcConfPath').value.trim(),
+      rcloneExe: document.getElementById('rcExePath').value.trim(),
+      enabled: true
+    };
+    if (!payload.configPath) { showToast('请选择或输入 rclone.conf 路径'); return; }
+    const res = await fetch('/api/rclone/configs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!data.ok) { showToast(data.error || '保存失败'); return; }
+    showToast(editingCfgId ? '配置与独立代理已更新' : 'Rclone 配置已添加');
+    resetRcForm();
+    await refreshAll();
+  }
+
+  async function deleteRcConfig(id) {
+    if (!confirm('确定删除该 Rclone 配置及关联的网盘目录？')) return;
+    await fetch('/api/rclone/configs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', id })
+    });
+    if (brwCfgId === id) closeCloudBrowser();
+    showToast('已删除配置');
+    await refreshAll();
+  }
+
+  // Cloud Directory Browser
+  async function openCloudBrowser(cfgId) {
+    const cfg = (stateData.rcloneConfigs || []).find(c => c.id === cfgId);
+    if (!cfg) return;
+    brwCfgId = cfgId; brwCfgName = cfg.name; brwRemote = ''; brwPath = '';
+    document.getElementById('cloudBrowser').classList.add('open');
+    document.getElementById('brwTitle').textContent = `浏览网盘 · ${cfg.name} (${cfg.proxy ? '代理: ' + cfg.proxy : '直连'})`;
+    document.getElementById('brwRemotes').innerHTML = '<span class="empty">读取网盘节点中...</span>';
+    document.getElementById('brwList').innerHTML = '';
+
+    const res = await fetch('/api/rclone/remotes?configId=' + encodeURIComponent(cfgId));
+    const data = await res.json();
+    if (!data.ok || !data.remotes || data.remotes.length === 0) {
+      document.getElementById('brwRemotes').innerHTML = `<span style="color:#ff869a">${esc(data.error || '未找到网盘节点')}</span>`;
+      return;
+    }
+    document.getElementById('brwRemotes').innerHTML = data.remotes.map(r =>
+      `<button class="btn" data-r="${escAttr(r.name)}" onclick="selectBrwRemote('${escAttr(r.name)}')">${esc(r.name)}${r.type ? ' (' + esc(r.type) + ')' : ''}</button>`
+    ).join('');
+    selectBrwRemote(data.remotes[0].name);
+  }
+
+  function closeCloudBrowser() {
+    document.getElementById('cloudBrowser').classList.remove('open');
+  }
+
+  async function selectBrwRemote(name) {
+    brwRemote = name; brwPath = '';
+    document.querySelectorAll('#brwRemotes .btn').forEach(b => b.classList.toggle('primary', b.dataset.r === name));
+    await loadBrwDir('');
+  }
+
+  async function loadBrwDir(sub) {
+    brwPath = sub;
+    document.getElementById('brwPath').textContent = `${brwRemote}:/${brwPath}`;
+    const listEl = document.getElementById('brwList');
+    listEl.innerHTML = '<div class="empty">正在读取网盘目录...</div>';
+
+    const url = `/api/rclone/browse?configId=${encodeURIComponent(brwCfgId)}&remote=${encodeURIComponent(brwRemote)}&path=${encodeURIComponent(sub)}`;
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!data.ok) {
+      listEl.innerHTML = `<div style="color:#ff869a;font-size:12px;">读取失败: ${esc(data.error || '未知错误')}</div>`;
+      return;
+    }
+    const entries = data.entries || [];
+    if (entries.length === 0) {
+      listEl.innerHTML = '<div class="empty">无下级子文件夹，可直接点击上方「添加当前目录到视频库」</div>';
+      return;
+    }
+    listEl.innerHTML = entries.map(e => `
+      <div class="item" style="cursor:pointer" onclick="loadBrwDir('${escAttr(e.path)}')">
+        <div class="item-main"><div class="item-title">📂 ${esc(e.name)}</div></div>
+        <button class="btn primary" onclick="event.stopPropagation(); addCloudDir('${escAttr(e.path)}', '${escAttr(e.name)}')">选用此目录</button>
+      </div>
+    `).join('');
+  }
+
+  function brwUp() {
+    if (!brwPath) return;
+    const p = brwPath.split('/'); p.pop();
+    loadBrwDir(p.join('/'));
+  }
+
+  function addCurrentBrwDir() {
+    if (!brwRemote) return;
+    const lbl = brwPath ? `${brwCfgName} · ${brwPath.split('/').pop()}` : `${brwCfgName} · ${brwRemote}`;
+    addCloudDir(brwPath, lbl);
+  }
+
+  async function addCloudDir(remotePath, name) {
+    const label = name.includes('·') ? name : `${brwCfgName} · ${name}`;
+    const res = await fetch('/api/rclone/sources', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'add', configId: brwCfgId, remote: brwRemote, remotePath, label })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showToast('已添加网盘目录，正在后台扫描...');
+      await refreshAll();
+    } else {
+      showToast(data.error || '添加失败');
+    }
+  }
+
+  async function removeCloudSource(id) {
+    await fetch('/api/rclone/sources', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', id })
+    });
+    showToast('已移除网盘目录');
+    await refreshAll();
+  }
+
+  async function rescanLocal() {
+    showToast('正在扫描本地目录...');
+    await fetch('/api/rescan?cloud=0');
+    await refreshAll();
+    showToast('本地扫描完成');
+  }
+  async function rescanCloud() {
+    showToast('正在扫描网盘视频...');
+    await fetch('/api/rclone/rescan', { method: 'POST' });
+    await refreshAll();
+    showToast('网盘扫描完成');
+  }
+  async function rescanAll() {
+    showToast('正在全量扫描本地与网盘...');
+    await fetch('/api/rescan');
+    await refreshAll();
+    showToast('全量扫描完成');
+  }
+
+  // System & Rclone Auto-Updater
+  async function loadUpdaterStatus() {
+    const res = await fetch('/api/rclone/updater');
+    const st = await res.json();
+    updaterState = st;
+
+    document.getElementById('upPathDesc').textContent = '当前生效: ' + (st.installedPath || '尚未安装 (托管路径: ' + st.managedPath + ')');
+    document.getElementById('upCurVer').textContent = st.installedVersion || '未安装';
+    document.getElementById('upLatestVer').textContent = st.latestVersion || '点击右侧检查';
+    document.getElementById('swAutoUp').classList.toggle('on', !!st.autoUpdate);
+
+    const proxyInp = document.getElementById('upProxyInput');
+    if (document.activeElement !== proxyInp) proxyInp.value = st.updateProxy || '';
+
+    document.getElementById('btnCheckUp').disabled = !!st.busy;
+    document.getElementById('btnRunUp').disabled = !!st.busy;
+
+    const pWrap = document.getElementById('upProgressWrap');
+    if (st.busy || st.stage) {
+      pWrap.style.display = 'flex';
+      document.getElementById('upStageText').textContent = st.stage || '';
+      document.getElementById('upPctText').textContent = (st.progress || 0) + '%';
+      document.getElementById('upFill').style.width = (st.progress || 0) + '%';
+    } else {
+      pWrap.style.display = 'none';
+    }
+
+    const errEl = document.getElementById('upErrText');
+    if (st.lastError) {
+      errEl.style.display = 'block';
+      errEl.textContent = '错误: ' + st.lastError;
+    } else {
+      errEl.style.display = 'none';
+    }
+
+    if (st.busy) {
+      clearTimeout(updaterPollTimer);
+      updaterPollTimer = setTimeout(loadUpdaterStatus, 500);
+    }
+  }
+
+  async function triggerRcloneUpdater(action) {
+    await fetch('/api/rclone/updater', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action })
+    });
+    loadUpdaterStatus();
+    setTimeout(refreshAll, 2500);
+  }
+
+  async function toggleRcloneAutoUpdate() {
+    const next = !(updaterState && updaterState.autoUpdate);
+    await fetch('/api/rclone/updater', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'settings', autoUpdate: next, updateProxy: document.getElementById('upProxyInput').value.trim() })
+    });
+    showToast(next ? '已开启 rclone 定期自动更新' : '已关闭 rclone 自动更新');
+    loadUpdaterStatus();
+  }
+
+  async function saveUpdaterSettings() {
+    const au = updaterState ? !!updaterState.autoUpdate : true;
+    await fetch('/api/rclone/updater', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'settings', autoUpdate: au, updateProxy: document.getElementById('upProxyInput').value.trim() })
+    });
+    showToast('已保存更新代理');
+    loadUpdaterStatus();
+  }
+
+  async function toggleAutorun() {
+    const sw = document.getElementById('swAutorun');
+    const next = !sw.classList.contains('on');
+    await fetch('/api/desktop/autostart', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next })
+    });
+    sw.classList.toggle('on', next);
+    showToast(next ? '已开启开机静默自启' : '已关闭开机自启');
+  }
+
+  async function hideToTray() {
+    await fetch('/api/desktop/hide', { method: 'POST' });
+  }
+
+  refreshAll();
+  loadUpdaterStatus();
+  setInterval(refreshAll, 4500);
+</script>
+</body>
+</html>

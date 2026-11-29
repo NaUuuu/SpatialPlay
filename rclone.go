@@ -97,7 +97,8 @@ func makeShortID(seed string) string {
 	return hex.EncodeToString(h[:6])
 }
 
-// resolveRcloneExe returns the executable path for a config (or default system rclone).
+// resolveRcloneExe returns the executable path for a config:
+// 1) Explicit custom path, 2) Managed auto-updated bin\rclone.exe, 3) System PATH / exeDir.
 func resolveRcloneExe(customExe string) (string, error) {
 	customExe = strings.TrimSpace(customExe)
 	if customExe != "" {
@@ -109,14 +110,18 @@ func resolveRcloneExe(customExe string) (string, error) {
 		}
 		return "", fmt.Errorf("指定的 rclone.exe 不存在: %s", customExe)
 	}
-	if p, err := exec.LookPath("rclone"); err == nil {
-		return p, nil
+	managed := getManagedRclonePath()
+	if info, err := os.Stat(managed); err == nil && !info.IsDir() {
+		return managed, nil
 	}
 	localCandidate := filepath.Join(state.ExeDir, "rclone.exe")
 	if info, err := os.Stat(localCandidate); err == nil && !info.IsDir() {
 		return localCandidate, nil
 	}
-	return "", errors.New("未找到 rclone.exe，请将其加入系统 PATH 或在配置中指定路径")
+	if p, err := exec.LookPath("rclone"); err == nil {
+		return p, nil
+	}
+	return "", errors.New("未找到 rclone.exe，请在「系统与更新」中点击自动下载")
 }
 
 func checkDefaultRclone() (bool, string) {

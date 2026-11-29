@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"mime"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,13 +21,13 @@ import (
 	"time"
 )
 
-//go:embed index.html icon.png
+//go:embed index.html desktop.html icon.png
 var embeddedFiles embed.FS
 
 const (
 	ServerPort    = "25251"
 	ServerPortInt = 25251
-	AppVersion    = "2.0.0"
+	AppVersion    = "2.1.0"
 )
 
 type VideoItem struct {
@@ -52,27 +51,32 @@ type VideoItem struct {
 }
 
 type ServerState struct {
-	mu            sync.RWMutex
-	RootDirs      []string              `json:"rootDirs"`
-	WatchedMap    map[string]bool       `json:"watched"`
-	FavoriteMap   map[string]bool       `json:"favorites"`
-	RcloneConfigs []RcloneConfig        `json:"rcloneConfigs"`
-	RcloneSources []RcloneSource        `json:"rcloneSources"`
-	LocalVideos   []*VideoItem          `json:"-"`
-	Videos        []*VideoItem          `json:"-"`
-	VideoByID     map[string]*VideoItem `json:"-"`
-	StateFile     string                `json:"-"`
-	ExePath       string                `json:"-"`
-	ExeDir        string                `json:"-"`
-	HasFFmpeg     bool                  `json:"hasFfmpeg"`
-	HasRclone     bool                  `json:"hasRclone"`
+	mu                sync.RWMutex
+	RootDirs          []string              `json:"rootDirs"`
+	WatchedMap        map[string]bool       `json:"watched"`
+	FavoriteMap       map[string]bool       `json:"favorites"`
+	RcloneConfigs     []RcloneConfig        `json:"rcloneConfigs"`
+	RcloneSources     []RcloneSource        `json:"rcloneSources"`
+	RcloneAutoUpdate  bool                  `json:"rcloneAutoUpdate"`
+	RcloneUpdateProxy string                `json:"rcloneUpdateProxy"`
+	LastRcloneCheck   int64                 `json:"lastRcloneCheck"`
+	LocalVideos       []*VideoItem          `json:"-"`
+	Videos            []*VideoItem          `json:"-"`
+	VideoByID         map[string]*VideoItem `json:"-"`
+	StateFile         string                `json:"-"`
+	ExePath           string                `json:"-"`
+	ExeDir            string                `json:"-"`
+	HasFFmpeg         bool                  `json:"hasFfmpeg"`
+	HasRclone         bool                  `json:"hasRclone"`
 }
 
 var (
 	state = &ServerState{
-		WatchedMap:  make(map[string]bool),
-		FavoriteMap: make(map[string]bool),
-		VideoByID:   make(map[string]*VideoItem),
+		WatchedMap:        make(map[string]bool),
+		FavoriteMap:       make(map[string]bool),
+		VideoByID:         make(map[string]*VideoItem),
+		RcloneAutoUpdate:  true,
+		RcloneUpdateProxy: "http://127.0.0.1:7890",
 	}
 	supportedExts = map[string]bool{
 		".mp4": true, ".mov": true, ".m4v": true,
@@ -115,6 +119,7 @@ func main() {
 
 	go startHTTPServer()
 	go startMDNSResponder(ServerPortInt)
+	startRcloneAutoUpdateLoop()
 
 	// Fast 3s watcher for local folders
 	go func() {
@@ -141,6 +146,7 @@ func main() {
 func startHTTPServer() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleIndex)
+	mux.HandleFunc("/desktop", handleDesktopHTML)
 	mux.HandleFunc("/manifest.json", handleManifest)
 	mux.HandleFunc("/sw.js", handleServiceWorker)
 	mux.HandleFunc("/icon.png", handleIcon)
@@ -155,13 +161,20 @@ func startHTTPServer() {
 	mux.HandleFunc("/api/stream/", handleStream)
 	mux.HandleFunc("/api/hls/", handleHLS)
 
-	// Rclone cloud drive APIs
+	// Rclone cloud drive & auto-updater APIs
 	mux.HandleFunc("/api/rclone/detect", handleRcloneDetect)
 	mux.HandleFunc("/api/rclone/configs", handleRcloneConfigs)
 	mux.HandleFunc("/api/rclone/remotes", handleRcloneRemotes)
 	mux.HandleFunc("/api/rclone/browse", handleRcloneBrowse)
 	mux.HandleFunc("/api/rclone/sources", handleRcloneSources)
 	mux.HandleFunc("/api/rclone/rescan", handleRcloneRescan)
+	mux.HandleFunc("/api/rclone/updater", handleRcloneUpdater)
+
+	// Native desktop console helpers (loopback only)
+	mux.HandleFunc("/api/desktop/pick-folder", handleDesktopPickFolder)
+	mux.HandleFunc("/api/desktop/pick-file", handleDesktopPickFile)
+	mux.HandleFunc("/api/desktop/autostart", handleDesktopAutoStart)
+	mux.HandleFunc("/api/desktop/hide", handleDesktopHide)
 
 	server := &http.Server{
 		Addr:              "0.0.0.0:" + ServerPort,
@@ -200,12 +213,15 @@ func loadWatchedState() {
 		return
 	}
 	var saved struct {
-		RootDir       string          `json:"rootDir"`
-		RootDirs      []string        `json:"rootDirs"`
-		Watched       map[string]bool `json:"watched"`
-		Favorites     map[string]bool `json:"favorites"`
-		RcloneConfigs []RcloneConfig  `json:"rcloneConfigs"`
-		RcloneSources []RcloneSource  `json:"rcloneSources"`
+		RootDir           string          `json:"rootDir"`
+		RootDirs          []string        `json:"rootDirs"`
+		Watched           map[string]bool `json:"watched"`
+		Favorites         map[string]bool `json:"favorites"`
+		RcloneConfigs     []RcloneConfig  `json:"rcloneConfigs"`
+		RcloneSources     []RcloneSource  `json:"rcloneSources"`
+		RcloneAutoUpdate  *bool           `json:"rcloneAutoUpdate"`
+		RcloneUpdateProxy *string         `json:"rcloneUpdateProxy"`
+		LastRcloneCheck   int64           `json:"lastRcloneCheck"`
 	}
 	if err := json.Unmarshal(data, &saved); err == nil {
 		if saved.Watched != nil {
@@ -220,6 +236,13 @@ func loadWatchedState() {
 		if saved.RcloneSources != nil {
 			state.RcloneSources = saved.RcloneSources
 		}
+		if saved.RcloneAutoUpdate != nil {
+			state.RcloneAutoUpdate = *saved.RcloneAutoUpdate
+		}
+		if saved.RcloneUpdateProxy != nil {
+			state.RcloneUpdateProxy = *saved.RcloneUpdateProxy
+		}
+		state.LastRcloneCheck = saved.LastRcloneCheck
 		var dirs []string
 		for _, d := range saved.RootDirs {
 			d = filepath.Clean(strings.TrimSpace(d))
@@ -249,17 +272,23 @@ func appendUniqueDir(list []string, dir string) []string {
 
 func saveWatchedStateLocked() {
 	payload := struct {
-		RootDirs      []string        `json:"rootDirs"`
-		Watched       map[string]bool `json:"watched"`
-		Favorites     map[string]bool `json:"favorites"`
-		RcloneConfigs []RcloneConfig  `json:"rcloneConfigs,omitempty"`
-		RcloneSources []RcloneSource  `json:"rcloneSources,omitempty"`
+		RootDirs          []string        `json:"rootDirs"`
+		Watched           map[string]bool `json:"watched"`
+		Favorites         map[string]bool `json:"favorites"`
+		RcloneConfigs     []RcloneConfig  `json:"rcloneConfigs,omitempty"`
+		RcloneSources     []RcloneSource  `json:"rcloneSources,omitempty"`
+		RcloneAutoUpdate  bool            `json:"rcloneAutoUpdate"`
+		RcloneUpdateProxy string          `json:"rcloneUpdateProxy"`
+		LastRcloneCheck   int64           `json:"lastRcloneCheck,omitempty"`
 	}{
-		RootDirs:      state.RootDirs,
-		Watched:       state.WatchedMap,
-		Favorites:     state.FavoriteMap,
-		RcloneConfigs: state.RcloneConfigs,
-		RcloneSources: state.RcloneSources,
+		RootDirs:          state.RootDirs,
+		Watched:           state.WatchedMap,
+		Favorites:         state.FavoriteMap,
+		RcloneConfigs:     state.RcloneConfigs,
+		RcloneSources:     state.RcloneSources,
+		RcloneAutoUpdate:  state.RcloneAutoUpdate,
+		RcloneUpdateProxy: state.RcloneUpdateProxy,
+		LastRcloneCheck:   state.LastRcloneCheck,
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err == nil {
@@ -397,6 +426,17 @@ func rebuildMergedVideos() {
 	state.mu.Unlock()
 
 	updateGUIStatus()
+}
+
+func handleDesktopHTML(w http.ResponseWriter, r *http.Request) {
+	data, err := embeddedFiles.ReadFile("desktop.html")
+	if err != nil {
+		http.Error(w, "Missing desktop.html", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(data)
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -1138,26 +1178,17 @@ func httpBadRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func getPrimaryLANIP() string {
-	ifaces, err := net.Interfaces()
-	if err == nil {
-		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-				continue
-			}
-			addrs, _ := iface.Addrs()
-			for _, addr := range addrs {
-				var ip net.IP
-				switch v := addr.(type) {
-				case *net.IPNet:
-					ip = v.IP
-				case *net.IPAddr:
-					ip = v.IP
-				}
-				if ip != nil && !ip.IsLoopback() && ip.To4() != nil {
-					return ip.To4().String()
-				}
-			}
+	ifaces := getActiveLANInterfaces()
+	bestScore := -9999
+	bestIP := ""
+	for _, info := range ifaces {
+		if info.score > bestScore {
+			bestScore = info.score
+			bestIP = info.ip.String()
 		}
+	}
+	if bestIP != "" {
+		return bestIP
 	}
 	return "127.0.0.1"
 }

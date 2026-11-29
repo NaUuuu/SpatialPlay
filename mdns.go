@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -12,11 +13,100 @@ import (
 const (
 	mdnsAddr        = "224.0.0.251:5353"
 	mdnsServiceType = "_tiktoklan._tcp.local."
+	udpDiscoverPort = 25252
 )
 
-// startMDNSResponder broadcasts _tiktoklan._tcp.local. on the LAN so iOS NWBrowser
-// can discover this Windows server automatically with zero external Go dependencies.
+type lanIfaceInfo struct {
+	iface     net.Interface
+	ip        net.IP
+	broadcast net.IP
+	score     int
+}
+
+func isVirtualInterfaceName(name string) bool {
+	low := strings.ToLower(name)
+	virtualHints := []string{
+		"clash", "meta", "mihomo", "wintun", "tun", "tap", "utun",
+		"wsl", "hyper-v", "vethernet", "vmware", "virtualbox", "vbox",
+		"zerotier", "tailscale", "wireguard", "docker", "loopback", "bluetooth",
+	}
+	for _, h := range virtualHints {
+		if strings.Contains(low, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func getActiveLANInterfaces() []lanIfaceInfo {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var res []lanIfaceInfo
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		isVirt := isVirtualInterfaceName(iface.Name)
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			// Skip Clash fake-IP benchmark subnet 198.18.0.0/15
+			if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+				continue
+			}
+
+			score := 10
+			if ip4[0] == 192 && ip4[1] == 168 {
+				score = 100
+			} else if ip4[0] == 10 {
+				score = 80
+			} else if ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31 {
+				score = 70
+			}
+			if isVirt {
+				score -= 60
+			}
+
+			mask := ipNet.Mask
+			bcast := net.IPv4(255, 255, 255, 255)
+			if len(mask) == 4 {
+				bcast = net.IPv4(
+					ip4[0]|^mask[0],
+					ip4[1]|^mask[1],
+					ip4[2]|^mask[2],
+					ip4[3]|^mask[3],
+				)
+			}
+
+			res = append(res, lanIfaceInfo{
+				iface:     iface,
+				ip:        ip4,
+				broadcast: bcast,
+				score:     score,
+			})
+		}
+	}
+	return res
+}
+
+// startMDNSResponder starts BOTH multi-interface Bonjour/mDNS (_tiktoklan._tcp.local.)
+// AND direct UDP LAN broadcast discovery on port 25252 so iOS finds the server reliably
+// even when Windows has Clash TUN or multiple virtual network adapters.
 func startMDNSResponder(port int) {
+	go startUDPBroadcastDiscovery(port)
+
 	addr, err := net.ResolveUDPAddr("udp4", mdnsAddr)
 	if err != nil {
 		return
@@ -24,26 +114,37 @@ func startMDNSResponder(port int) {
 
 	hostName, err := os.Hostname()
 	if err != nil || strings.TrimSpace(hostName) == "" {
-		hostName = "TikTokLAN-PC"
+		hostName = "SpatialPlay-PC"
 	}
-	// Sanitize hostname for DNS label
 	cleanHost := sanitizeDNSLabel(hostName)
 	instanceName := cleanHost + "._tiktoklan._tcp.local."
 	targetHost := cleanHost + ".local."
 
-	// Periodic unsolicited announcements on every active IPv4 multicast interface
+	// Periodic mDNS announcements sent explicitly out of each physical LAN interface
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
+		ticker := time.NewTicker(8 * time.Second)
 		defer ticker.Stop()
 
-		sendMDNSAnnouncement(addr, instanceName, targetHost, port)
+		sendMDNSOnAllLAN(addr, instanceName, targetHost, port)
 		for range ticker.C {
-			sendMDNSAnnouncement(addr, instanceName, targetHost, port)
+			sendMDNSOnAllLAN(addr, instanceName, targetHost, port)
 		}
 	}()
 
-	// Listen for incoming mDNS queries and answer when _tiktoklan._tcp.local. is queried
-	conn, err := net.ListenMulticastUDP("udp4", nil, addr)
+	// Listen for mDNS queries on every physical LAN interface
+	ifaces := getActiveLANInterfaces()
+	for _, info := range ifaces {
+		if info.score <= 0 {
+			continue
+		}
+		go listenMDNSOnInterface(&info.iface, addr, instanceName, targetHost, port)
+	}
+	// Also listen on default interface as fallback
+	go listenMDNSOnInterface(nil, addr, instanceName, targetHost, port)
+}
+
+func listenMDNSOnInterface(ifi *net.Interface, addr *net.UDPAddr, instanceName, targetHost string, port int) {
+	conn, err := net.ListenMulticastUDP("udp4", ifi, addr)
 	if err != nil {
 		return
 	}
@@ -57,14 +158,113 @@ func startMDNSResponder(port int) {
 			continue
 		}
 		flags := binary.BigEndian.Uint16(buf[2:4])
-		// Only respond to queries (QR bit == 0)
 		if flags&0x8000 != 0 {
 			continue
 		}
 		if packetMentionsService(buf[:n]) {
-			sendMDNSAnnouncement(addr, instanceName, targetHost, port)
+			sendMDNSOnAllLAN(addr, instanceName, targetHost, port)
 		}
 	}
+}
+
+func sendMDNSOnAllLAN(dst *net.UDPAddr, instanceName, targetHost string, port int) {
+	ifaces := getActiveLANInterfaces()
+	if len(ifaces) == 0 {
+		return
+	}
+	for _, info := range ifaces {
+		if info.score <= 0 {
+			continue
+		}
+		pkt := buildMDNSResponsePacket(instanceName, targetHost, info.ip, uint16(port))
+		laddr := &net.UDPAddr{IP: info.ip, Port: 0}
+		conn, err := net.DialUDP("udp4", laddr, dst)
+		if err != nil {
+			continue
+		}
+		_, _ = conn.Write(pkt)
+		_ = conn.Close()
+	}
+}
+
+// startUDPBroadcastDiscovery handles direct UDP probe/reply AND periodic LAN beacons on port 25252.
+func startUDPBroadcastDiscovery(httpPort int) {
+	hostName, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostName) == "" {
+		hostName = "SpatialPlay-PC"
+	}
+
+	buildPayload := func(ipStr string) []byte {
+		b, _ := json.Marshal(map[string]interface{}{
+			"app":     "TikTokLAN",
+			"name":    hostName,
+			"ip":      ipStr,
+			"port":    httpPort,
+			"version": AppVersion,
+		})
+		return b
+	}
+
+	// 1. Periodic LAN UDP beacon every 2.5s to subnet broadcast & 255.255.255.255
+	go func() {
+		ticker := time.NewTicker(2500 * time.Millisecond)
+		defer ticker.Stop()
+
+		sendBeacons := func() {
+			for _, info := range getActiveLANInterfaces() {
+				if info.score <= 0 {
+					continue
+				}
+				payload := buildPayload(info.ip.String())
+				laddr := &net.UDPAddr{IP: info.ip, Port: 0}
+				for _, targetIP := range []net.IP{info.broadcast, net.IPv4bcast} {
+					dst := &net.UDPAddr{IP: targetIP, Port: udpDiscoverPort}
+					if conn, err := net.DialUDP("udp4", laddr, dst); err == nil {
+						_, _ = conn.Write(payload)
+						_ = conn.Close()
+					}
+				}
+			}
+		}
+
+		sendBeacons()
+		for range ticker.C {
+			sendBeacons()
+		}
+	}()
+
+	// 2. Listen for active UDP discovery probes from iPhone
+	listenAddr := &net.UDPAddr{IP: net.IPv4zero, Port: udpDiscoverPort}
+	conn, err := net.ListenUDP("udp4", listenAddr)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	buf := make([]byte, 1024)
+	for {
+		n, remoteAddr, err := conn.ReadFromUDP(buf)
+		if err != nil || n == 0 {
+			continue
+		}
+		msg := strings.TrimSpace(string(buf[:n]))
+		if strings.Contains(msg, "SPATIALPLAY_DISCOVER") {
+			replyIP := pickMatchingLANIP(remoteAddr.IP)
+			_, _ = conn.WriteToUDP(buildPayload(replyIP), remoteAddr)
+		}
+	}
+}
+
+func pickMatchingLANIP(peer net.IP) string {
+	peer4 := peer.To4()
+	if peer4 != nil {
+		for _, info := range getActiveLANInterfaces() {
+			if info.score > 0 && info.ip[0] == peer4[0] && info.ip[1] == peer4[1] && info.ip[2] == peer4[2] {
+				return info.ip.String()
+			}
+		}
+	}
+	return getPrimaryLANIP()
 }
 
 func sanitizeDNSLabel(s string) string {
@@ -78,7 +278,7 @@ func sanitizeDNSLabel(s string) string {
 	}
 	res := strings.Trim(b.String(), "-")
 	if res == "" {
-		return "TikTokLAN-PC"
+		return "SpatialPlay-PC"
 	}
 	if len(res) > 48 {
 		res = res[:48]
@@ -89,22 +289,6 @@ func sanitizeDNSLabel(s string) string {
 func packetMentionsService(pkt []byte) bool {
 	lower := strings.ToLower(string(pkt))
 	return strings.Contains(lower, "_tiktoklan") || strings.Contains(lower, "_services")
-}
-
-func sendMDNSAnnouncement(dst *net.UDPAddr, instanceName, targetHost string, port int) {
-	ipStr := getPrimaryLANIP()
-	ip := net.ParseIP(ipStr).To4()
-	if ip == nil {
-		return
-	}
-
-	pkt := buildMDNSResponsePacket(instanceName, targetHost, ip, uint16(port))
-	conn, err := net.DialUDP("udp4", nil, dst)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-	_, _ = conn.Write(pkt)
 }
 
 func encodeDNSName(name string) []byte {
@@ -136,7 +320,6 @@ func appendDNSRecord(buf []byte, name string, rtype, rclass uint16, ttl uint32, 
 }
 
 func buildMDNSResponsePacket(instanceName, targetHost string, ip4 net.IP, port uint16) []byte {
-	// DNS Header: ID=0, Flags=0x8400 (Response + Authoritative), QD=0, AN=4, NS=0, AR=0
 	pkt := make([]byte, 12)
 	binary.BigEndian.PutUint16(pkt[2:4], 0x8400)
 	binary.BigEndian.PutUint16(pkt[6:8], 4)
@@ -150,19 +333,16 @@ func buildMDNSResponsePacket(instanceName, targetHost string, ip4 net.IP, port u
 		ttl     = 120
 	)
 
-	// 1. PTR: _tiktoklan._tcp.local. -> <instanceName>
 	pkt = appendDNSRecord(pkt, mdnsServiceType, typePTR, classIN, ttl, encodeDNSName(instanceName))
 
-	// 2. SRV: <instanceName> -> priority=0, weight=0, port, targetHost
 	srvData := make([]byte, 6)
 	binary.BigEndian.PutUint16(srvData[4:6], port)
 	srvData = append(srvData, encodeDNSName(targetHost)...)
 	pkt = appendDNSRecord(pkt, instanceName, typeSRV, classIN|0x8000, ttl, srvData)
 
-	// 3. TXT: version & path metadata
 	txtItems := []string{
 		"app=TikTokLAN",
-		"ver=2.0",
+		"ver=" + AppVersion,
 		fmt.Sprintf("port=%d", port),
 	}
 	var txtData []byte
@@ -171,8 +351,6 @@ func buildMDNSResponsePacket(instanceName, targetHost string, ip4 net.IP, port u
 		txtData = append(txtData, []byte(item)...)
 	}
 	pkt = appendDNSRecord(pkt, instanceName, typeTXT, classIN|0x8000, ttl, txtData)
-
-	// 4. A: <targetHost> -> IPv4
 	pkt = appendDNSRecord(pkt, targetHost, typeA, classIN|0x8000, ttl, ip4)
 
 	return pkt

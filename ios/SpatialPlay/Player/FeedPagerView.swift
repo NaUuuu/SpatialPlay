@@ -101,12 +101,52 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let size = view.bounds.size
-        guard size.width > 0, size.height > 0, size != lastLayoutSize else { return }
+        applyLayoutSize(view.bounds.size)
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.applyLayoutSize(size)
+        }, completion: { [weak self] _ in
+            self?.applyLayoutSize(size)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                self?.syncVisibleCellSurfaces()
+            }
+        })
+    }
+
+    private func applyLayoutSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let changed = abs(size.width - lastLayoutSize.width) > 0.5 || abs(size.height - lastLayoutSize.height) > 0.5
+        guard changed else { return }
         lastLayoutSize = size
-        collectionView.collectionViewLayout.invalidateLayout()
+
+        collectionView.frame = CGRect(origin: .zero, size: size)
+        if let flow = collectionView.collectionViewLayout as? UICollectionViewFlowLayout {
+            flow.itemSize = size
+            flow.invalidateLayout()
+        } else {
+            collectionView.collectionViewLayout.invalidateLayout()
+        }
+        collectionView.layoutIfNeeded()
+
         let targetY = CGFloat(store.currentIndex) * size.height
         collectionView.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
+        syncVisibleCellSurfaces()
+    }
+
+    private func syncVisibleCellSurfaces() {
+        let size = collectionView.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        for case let cell as VideoFeedCell in collectionView.visibleCells {
+            if let ip = collectionView.indexPath(for: cell) {
+                cell.frame = CGRect(x: 0, y: CGFloat(ip.item) * size.height, width: size.width, height: size.height)
+            }
+            cell.contentView.frame = cell.bounds
+            cell.playerContainer.frame = cell.contentView.bounds
+            cell.playerContainer.syncSurfaceLayout()
+        }
     }
 
     func syncFromStore() {
