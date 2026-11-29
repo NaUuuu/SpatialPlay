@@ -30,9 +30,10 @@ final class MPVMetalSurfaceView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         metalLayer.frame = bounds
+        let scale = metalLayer.contentsScale
         metalLayer.drawableSize = CGSize(
-            width: max(1, bounds.width * contentsScale),
-            height: max(1, bounds.height * contentsScale)
+            width: max(1, bounds.width * scale),
+            height: max(1, bounds.height * scale)
         )
     }
 }
