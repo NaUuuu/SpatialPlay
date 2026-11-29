@@ -1,0 +1,192 @@
+import Foundation
+
+final class APIClient {
+    var baseURL: String
+
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    init(baseURL: String) {
+        self.baseURL = APIClient.normalize(baseURL)
+    }
+
+    static func normalize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        if !s.isEmpty && !s.hasPrefix("http://") && !s.hasPrefix("https://") {
+            s = "http://" + s
+        }
+        if let url = URL(string: s), url.port == nil, !s.isEmpty {
+            s += ":25251"
+        }
+        return s
+    }
+
+    func streamURL(for item: VideoItem, forceSmoothHLS: Bool) -> URL? {
+        if forceSmoothHLS {
+            return URL(string: "\(baseURL)/api/hls/\(item.id)/index.m3u8?mode=transcode")
+        }
+        return URL(string: "\(baseURL)/api/stream/\(item.id)")
+    }
+
+    private func get<T: Decodable>(_ path: String) async throws -> T {
+        guard let url = URL(string: baseURL + path) else {
+            throw URLError(.badURL)
+        }
+        let (data, resp) = try await session.data(from: url)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func post<Body: Encodable, T: Decodable>(_ path: String, body: Body) async throws -> T {
+        guard let url = URL(string: baseURL + path) else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func fetchServerInfo() async throws -> ServerInfo {
+        try await get("/api/info")
+    }
+
+    func fetchVideos(quick: Bool = false) async throws -> VideosResponse {
+        let q = quick ? "?quick=1&t=\(Int(Date().timeIntervalSince1970))" : "?t=\(Int(Date().timeIntervalSince1970))"
+        return try await get("/api/videos" + q)
+    }
+
+    func markWatched(id: String, watched: Bool) async throws {
+        struct Payload: Encodable { let id: String; let watched: Bool }
+        let _: SimpleOKResponse = try await post("/api/watched", body: Payload(id: id, watched: watched))
+    }
+
+    func markFavorite(id: String, favorite: Bool) async throws {
+        struct Payload: Encodable { let id: String; let favorite: Bool }
+        let _: SimpleOKResponse = try await post("/api/favorite", body: Payload(id: id, favorite: favorite))
+    }
+
+    func deleteOne(id: String) async throws -> SimpleOKResponse {
+        struct Payload: Encodable { let id: String }
+        return try await post("/api/delete-one", body: Payload(id: id))
+    }
+
+    func deleteWatched() async throws -> DeleteWatchedResponse {
+        struct Empty: Encodable {}
+        return try await post("/api/delete-watched", body: Empty())
+    }
+
+    func rescan(includeCloud: Bool = true) async throws -> VideosResponse {
+        return try await get(includeCloud ? "/api/rescan" : "/api/rescan?cloud=0")
+    }
+
+    func manageLocalDir(action: String, dir: String) async throws -> DirsResponse {
+        struct Payload: Encodable { let action: String; let dir: String }
+        return try await post("/api/dirs", body: Payload(action: action, dir: dir))
+    }
+
+    // MARK: - Rclone Cloud APIs
+
+    func detectRclone() async throws -> RcloneDetectResponse {
+        try await get("/api/rclone/detect")
+    }
+
+    func fetchRcloneConfigs() async throws -> RcloneConfigsResponse {
+        try await get("/api/rclone/configs")
+    }
+
+    func saveRcloneConfig(
+        action: String,
+        id: String = "",
+        name: String,
+        rcloneExe: String,
+        configPath: String,
+        proxy: String,
+        enabled: Bool = true
+    ) async throws -> RcloneConfigsResponse {
+        struct Payload: Encodable {
+            let action: String
+            let id: String
+            let name: String
+            let rcloneExe: String
+            let configPath: String
+            let proxy: String
+            let enabled: Bool
+        }
+        return try await post(
+            "/api/rclone/configs",
+            body: Payload(
+                action: action,
+                id: id,
+                name: name,
+                rcloneExe: rcloneExe,
+                configPath: configPath,
+                proxy: proxy,
+                enabled: enabled
+            )
+        )
+    }
+
+    func deleteRcloneConfig(id: String) async throws -> RcloneConfigsResponse {
+        struct Payload: Encodable { let action: String; let id: String }
+        return try await post("/api/rclone/configs", body: Payload(action: "delete", id: id))
+    }
+
+    func fetchRcloneRemotes(configId: String) async throws -> RcloneRemotesResponse {
+        let q = configId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? configId
+        return try await get("/api/rclone/remotes?configId=\(q)")
+    }
+
+    func browseRclone(configId: String, remote: String, path: String) async throws -> RcloneBrowseResponse {
+        var comps = URLComponents(string: baseURL + "/api/rclone/browse")!
+        comps.queryItems = [
+            URLQueryItem(name: "configId", value: configId),
+            URLQueryItem(name: "remote", value: remote),
+            URLQueryItem(name: "path", value: path)
+        ]
+        guard let url = comps.url else { throw URLError(.badURL) }
+        let (data, _) = try await session.data(from: url)
+        return try JSONDecoder().decode(RcloneBrowseResponse.self, from: data)
+    }
+
+    func addRcloneSource(configId: String, remote: String, remotePath: String, label: String) async throws -> RcloneSourcesResponse {
+        struct Payload: Encodable {
+            let action: String
+            let configId: String
+            let remote: String
+            let remotePath: String
+            let label: String
+        }
+        return try await post(
+            "/api/rclone/sources",
+            body: Payload(action: "add", configId: configId, remote: remote, remotePath: remotePath, label: label)
+        )
+    }
+
+    func removeRcloneSource(id: String) async throws -> RcloneSourcesResponse {
+        struct Payload: Encodable { let action: String; let id: String }
+        return try await post("/api/rclone/sources", body: Payload(action: "remove", id: id))
+    }
+
+    func rescanRclone() async throws {
+        struct Empty: Encodable {}
+        guard let url = URL(string: baseURL + "/api/rclone/rescan") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = try JSONEncoder().encode(Empty())
+        _ = try await session.data(for: req)
+    }
+}

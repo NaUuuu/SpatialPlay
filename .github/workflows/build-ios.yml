@@ -1,0 +1,82 @@
+name: Build iOS Unsigned IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios.yml'
+  workflow_dispatch:
+  release:
+    types: [ published ]
+
+jobs:
+  build-ipa:
+    name: Compile SpatialPlay.ipa (macOS)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode Version
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode Project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Resolve Swift Packages (MPVKit)
+        working-directory: ios
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project SpatialPlay.xcodeproj \
+            -scheme SpatialPlay
+
+      - name: Build Unsigned iOS App (arm64)
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project SpatialPlay.xcodeproj \
+            -scheme SpatialPlay \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package Unsigned IPA
+        working-directory: ios
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SpatialPlay.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: SpatialPlay.app not found at $APP_PATH"
+            find build/DerivedData -maxdepth 5
+            exit 1
+          fi
+          rm -rf build/Payload SpatialPlay-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -qry ../SpatialPlay-unsigned.ipa Payload
+          ls -lh ../SpatialPlay-unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpatialPlay-unsigned-ipa
+          path: ios/SpatialPlay-unsigned.ipa
+          retention-days: 30

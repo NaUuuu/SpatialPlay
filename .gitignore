@@ -1,0 +1,18 @@
+# Windows binaries, backup icons & local runtime state (NEVER commit personal data or configs)
+TikTokLAN.exe
+rsrc.syso
+watched_state.json
+rclone_cache/
+*.conf
+2.ico
+3.ico
+g.ico
+
+# macOS / Xcode generated files
+.DS_Store
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+ios/build/
+ios/DerivedData/
+*.ipa
+*.xcarchive

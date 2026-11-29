@@ -1,0 +1,389 @@
+import SwiftUI
+
+struct ControlSheetView: View {
+    @EnvironmentObject var store: AppStore
+    @State private var newLocalDir: String = ""
+    @State private var confirmDeleteCurrent: Bool = false
+    @State private var confirmDeleteWatched: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Picker("面板", selection: $store.activeSheetTab) {
+                    ForEach(SheetTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                ScrollView {
+                    VStack(spacing: 14) {
+                        switch store.activeSheetTab {
+                        case .controls:
+                            controlsTab
+                        case .sources:
+                            sourcesTab
+                        case .cleanup:
+                            cleanupTab
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 24)
+                }
+            }
+            .background(Color.black.opacity(0.65).ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text(store.serverName.isEmpty ? "SpatialPlay 控制中心" : store.serverName)
+                        .font(.system(size: 15, weight: .bold))
+                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        store.showControlSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            store.showServerConnect = true
+                        }
+                    } label: {
+                        Label("换电脑", systemImage: "desktopcomputer")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        store.showControlSheet = false
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                }
+            }
+            .alert("确定永久删除当前视频？", isPresented: $confirmDeleteCurrent) {
+                Button("取消", role: .cancel) {}
+                Button("永久删除", role: .destructive) {
+                    Task { await store.deleteCurrentVideo() }
+                }
+            } message: {
+                if let v = store.currentVideo {
+                    Text("\(v.isCloud ? "【网盘源文件】" : "【本地文件】")\(v.name)")
+                }
+            }
+            .alert("确认一键清理已看视频？", isPresented: $confirmDeleteWatched) {
+                Button("取消", role: .cancel) {}
+                Button("全部永久删除", role: .destructive) {
+                    Task { await store.deleteAllWatched() }
+                }
+            } message: {
+                let list = store.cleanableWatchedVideos
+                let cloudCnt = list.filter(\.isCloud).count
+                Text("将永久删除 \(list.count) 个已看视频（含网盘 \(cloudCnt) 个），已收藏视频已自动保护。")
+            }
+        }
+    }
+
+    // MARK: - Tab 1: iOS Control Center Tiles & Preferences
+
+    private var controlsTab: some View {
+        let curVideo = store.currentVideo
+        let isWatched = curVideo?.watched ?? false
+        let isSmooth = curVideo.map { store.smoothVideoIDs.contains($0.id) } ?? false
+
+        return VStack(spacing: 14) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                controlTile(
+                    icon: store.isCleanMode ? "eye.slash.fill" : "sparkles",
+                    title: "清爽纯享",
+                    active: store.isCleanMode
+                ) {
+                    Haptics.light()
+                    store.isCleanMode.toggle()
+                    store.showControlSheet = false
+                }
+
+                controlTile(
+                    icon: store.fillMode == .fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    title: store.fillMode.title,
+                    active: store.fillMode == .fill
+                ) {
+                    Haptics.light()
+                    store.fillMode = (store.fillMode == .fit) ? .fill : .fit
+                }
+
+                controlTile(icon: "shuffle", title: "换一批", active: false) {
+                    store.reshuffle()
+                    store.showControlSheet = false
+                }
+
+                controlTile(
+                    icon: isWatched ? "checkmark.circle.fill" : "checkmark.circle",
+                    title: isWatched ? "已看" : "标为已看",
+                    active: isWatched
+                ) {
+                    store.toggleCurrentWatched()
+                }
+
+                controlTile(
+                    icon: "bolt.fill",
+                    title: isSmooth ? "1080p流畅" : "MPV原画",
+                    active: isSmooth
+                ) {
+                    store.toggleSmoothModeForCurrent()
+                }
+
+                controlTile(icon: "trash.fill", title: "删除当前", active: false, destructive: true) {
+                    if store.currentVideo != nil {
+                        confirmDeleteCurrent = true
+                    }
+                }
+            }
+
+            VStack(spacing: 0) {
+                prefRow(title: "查看已看列表", subtitle: "单独浏览历史已看视频") {
+                    Button("只看已看") {
+                        store.setFilter(.watched)
+                        store.showControlSheet = false
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Divider().opacity(0.2)
+
+                prefRow(title: "跨源播放顺序", subtitle: "混合本地与全部网盘目录") {
+                    Button(store.playOrder.title) {
+                        store.cyclePlayOrder()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Divider().opacity(0.2)
+
+                prefRow(title: "禁止已播视频重复", subtitle: "刷过的视频不再重复出现") {
+                    Toggle("", isOn: Binding(
+                        get: { store.forbidRepeat },
+                        set: { val in
+                            store.forbidRepeat = val
+                            store.rebuildFeed(resetIndex: false)
+                        }
+                    ))
+                    .labelsHidden()
+                }
+
+                Divider().opacity(0.2)
+
+                prefRow(title: "单手交互位置", subtitle: "同步切换侧边栏与横屏方向") {
+                    Button(store.handMode.title) {
+                        Haptics.light()
+                        store.handMode = (store.handMode == .right) ? .left : .right
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Divider().opacity(0.2)
+
+                prefRow(title: "长按屏幕快进倍速", subtitle: "按住视频画面时的加速倍率") {
+                    Button(String(format: "%.1fx", store.longPressSpeed)) {
+                        store.cycleLongPressSpeed()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 14)
+            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+        }
+    }
+
+    private func controlTile(
+        icon: String,
+        title: String,
+        active: Bool,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(destructive ? Color(red: 1.0, green: 0.45, blue: 0.55) : .white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 15)
+            .liquidGlass(
+                cornerRadius: 18,
+                tint: destructive
+                    ? Color.red.opacity(0.18)
+                    : (active ? Color.cyan.opacity(0.28) : Color.white.opacity(0.08)),
+                borderOpacity: active ? 0.48 : 0.18
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func prefRow<Control: View>(title: String, subtitle: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            Spacer()
+            control()
+        }
+        .padding(.vertical, 11)
+    }
+
+    // MARK: - Tab 2: Sources & Rclone Cloud Drives
+
+    private var sourcesTab: some View {
+        VStack(spacing: 14) {
+            RcloneManagerView()
+                .environmentObject(store)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("本地电脑视频目录", systemImage: "folder.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.82))
+                    Spacer()
+                    Button("扫描本地") {
+                        Task { await store.rescanServer(includeCloud: false) }
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                }
+
+                if store.rootDirs.isEmpty {
+                    Text("尚未添加本地文件夹")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.5))
+                } else {
+                    ForEach(store.rootDirs, id: \.self) { dir in
+                        HStack {
+                            Text(dir)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("移除") {
+                                Task {
+                                    if let res = try? await store.api.manageLocalDir(action: "remove", dir: dir), res.ok {
+                                        await store.refreshVideos(resetFeed: false)
+                                    }
+                                }
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.red.opacity(0.9))
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06)))
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("输入电脑本地路径 如 D:\\Videos", text: $newLocalDir)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                    Button("添加") {
+                        let d = newLocalDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !d.isEmpty else { return }
+                        Task {
+                            if let res = try? await store.api.manageLocalDir(action: "add", dir: d) {
+                                if res.ok {
+                                    newLocalDir = ""
+                                    await store.refreshVideos(resetFeed: false)
+                                    store.showToast("已添加本地目录")
+                                } else {
+                                    store.showToast(res.error ?? "路径无效")
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            .padding(14)
+            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+        }
+    }
+
+    // MARK: - Tab 3: Cleanup Watched (Local + Cloud)
+
+    private var cleanupTab: some View {
+        let cleanable = store.cleanableWatchedVideos
+        let totalMB = Double(store.cleanableWatchedBytes) / 1_048_576.0
+
+        return VStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("可清理的已看视频（收藏已自动保护）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.6))
+                        Text(String(format: "%d 个视频 (%.1f MB)", cleanable.count, totalMB))
+                            .font(.system(size: 18, weight: .bold))
+                    }
+                    Spacer()
+                    Button("全部重扫") {
+                        Task { await store.rescanServer(includeCloud: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if cleanable.isEmpty {
+                    Text("暂无可清理的已看视频")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                } else {
+                    ForEach(cleanable) { v in
+                        HStack(spacing: 10) {
+                            Image(systemName: v.isCloud ? "icloud.fill" : "folder.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(v.isCloud ? .cyan : .white.opacity(0.7))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(v.name)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                Text("\(v.folder) · \(v.formattedSize)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.55))
+                            }
+                            Spacer()
+                            Button("保留") {
+                                store.markWatched(id: v.id, watched: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(9)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06)))
+                    }
+                }
+
+                Button(role: .destructive) {
+                    confirmDeleteWatched = true
+                } label: {
+                    Text("一键永久删除所有已看视频（本地 + 网盘）")
+                        .font(.system(size: 14, weight: .bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 1.0, green: 0.22, blue: 0.37))
+                .disabled(cleanable.isEmpty)
+            }
+            .padding(14)
+            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+        }
+    }
+}

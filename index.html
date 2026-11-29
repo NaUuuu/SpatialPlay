@@ -1,0 +1,2275 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SpatialPlay" />
+  <meta name="theme-color" content="#000000" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon.png" />
+  <title>SpatialPlay · iOS 27</title>
+  <style>
+    :root {
+      --glass-border: rgba(255, 255, 255, 0.24);
+      --glass-highlight: inset 0 1px 1px rgba(255, 255, 255, 0.42), inset 0 -0.5px 1px rgba(255, 255, 255, 0.10);
+      --glass-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 2px 10px rgba(0, 0, 0, 0.25);
+      --safe-top: env(safe-area-inset-top, 16px);
+      --safe-bottom: env(safe-area-inset-bottom, 16px);
+      --accent: #ff375f;
+      --accent-blue: #4facfe;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: #000;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif;
+    }
+
+    input, select {
+      user-select: text;
+      -webkit-user-select: text;
+      font-family: inherit;
+    }
+
+    .liquid-glass {
+      background: linear-gradient(135deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.06) 100%);
+      backdrop-filter: blur(36px) saturate(200%) brightness(1.06);
+      -webkit-backdrop-filter: blur(36px) saturate(200%) brightness(1.06);
+      border: 0.5px solid var(--glass-border);
+      box-shadow: var(--glass-highlight), var(--glass-shadow);
+    }
+
+    .liquid-sheet {
+      background: linear-gradient(160deg, rgba(30, 32, 44, 0.84) 0%, rgba(12, 14, 20, 0.92) 100%);
+      backdrop-filter: blur(60px) saturate(220%);
+      -webkit-backdrop-filter: blur(60px) saturate(220%);
+      border-top: 0.5px solid rgba(255, 255, 255, 0.28);
+      box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.35), 0 -24px 60px rgba(0, 0, 0, 0.72);
+    }
+
+    .g-icon {
+      width: 24px;
+      height: 24px;
+      stroke: #fff;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+      filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.6));
+      transition: transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1), stroke 0.2s ease, fill 0.2s ease;
+      flex-shrink: 0;
+    }
+
+    .g-icon-sm { width: 16px; height: 16px; stroke-width: 2; }
+    .g-icon-xs { width: 13px; height: 13px; stroke-width: 2.1; }
+
+    #appStage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100dvh;
+      overflow: hidden;
+      background: #000;
+    }
+
+    /* Subtle top & bottom cinematic vignettes so text/icons stay crisp without opaque boxes */
+    .vignette-top, .vignette-bottom {
+      position: absolute;
+      left: 0; right: 0;
+      pointer-events: none;
+      z-index: 15;
+      transition: opacity 0.28s ease;
+    }
+    .vignette-top {
+      top: 0; height: 120px;
+      background: linear-gradient(180deg, rgba(0,0,0,0.52) 0%, rgba(0,0,0,0) 100%);
+    }
+    .vignette-bottom {
+      bottom: 0; height: 180px;
+      background: linear-gradient(0deg, rgba(0,0,0,0.68) 0%, rgba(0,0,0,0.18) 55%, rgba(0,0,0,0) 100%);
+    }
+
+    /* Minimal Top Bar (2 elements only: Center Glass Capsule + Corner Manager Icon) */
+    .top-bar {
+      position: absolute;
+      top: calc(var(--safe-top) + 6px);
+      left: 14px;
+      right: 14px;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      transition: opacity 0.25s ease, transform 0.25s ease;
+    }
+
+    .top-capsule {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 999px;
+    }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.68);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 6px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      letter-spacing: 0.2px;
+    }
+
+    .seg-btn.active {
+      background: rgba(255, 255, 255, 0.24);
+      color: #fff;
+      box-shadow: inset 0 1px 0.5px rgba(255,255,255,0.48), 0 3px 10px rgba(0,0,0,0.22);
+    }
+
+    .seg-btn[data-filter="favorite"].active {
+      background: linear-gradient(135deg, rgba(255, 55, 95, 0.55), rgba(255, 100, 130, 0.32));
+    }
+
+    .top-corner-btn {
+      position: absolute;
+      right: 0;
+      pointer-events: auto;
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      border: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      cursor: pointer;
+      transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .top-corner-btn:active { transform: scale(0.88); }
+    body.left-hand .top-corner-btn { right: auto; left: 0; }
+
+    .dot-badge {
+      position: absolute;
+      top: -2px;
+      right: -2px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #ff375f, #ff5e3a);
+      color: #fff;
+      font-size: 9px;
+      font-weight: 700;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 6px rgba(255, 55, 95, 0.5);
+    }
+    .dot-badge.visible { display: flex; }
+
+    /* Feed */
+    #feed {
+      width: 100%;
+      height: 100%;
+      overflow-y: scroll;
+      scroll-snap-type: y mandatory;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    #feed::-webkit-scrollbar { display: none; }
+
+    .slide {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      scroll-snap-align: start;
+      scroll-snap-stop: always;
+      overflow: hidden;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .slide video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+    .slide.cover-mode video { object-fit: cover; }
+
+    /* Minimal TikTok-style 4-Icon Floating Side Rail */
+    .side-rail {
+      position: absolute;
+      right: 12px;
+      bottom: calc(var(--safe-bottom) + 86px);
+      z-index: 35;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      transition: opacity 0.25s ease, transform 0.25s ease;
+    }
+    body.left-hand .side-rail { right: auto; left: 12px; }
+
+    .rail-btn {
+      background: transparent;
+      border: none;
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      padding: 2px;
+      transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .rail-btn:active { transform: scale(0.84); }
+
+    .rail-icon-wrap {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 0.5px solid rgba(255, 255, 255, 0.16);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+      transition: background 0.22s ease, border-color 0.22s ease;
+    }
+
+    .rail-btn.fav-active .rail-icon-wrap {
+      background: rgba(255, 55, 95, 0.28);
+      border-color: rgba(255, 110, 140, 0.65);
+    }
+    .rail-btn.fav-active .g-icon {
+      fill: #ff375f;
+      stroke: #ff375f;
+      filter: drop-shadow(0 0 10px rgba(255, 55, 95, 0.7));
+    }
+    .rail-btn.muted-active .rail-icon-wrap {
+      background: rgba(255, 180, 50, 0.20);
+      border-color: rgba(255, 200, 90, 0.5);
+    }
+
+    .rail-label {
+      font-size: 10px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.90);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+      letter-spacing: 0.2px;
+    }
+
+    /* Clean-mode restore pill (only shown when clean mode is active) */
+    .clean-exit-btn {
+      position: absolute;
+      right: 14px;
+      bottom: calc(var(--safe-bottom) + 48px);
+      z-index: 45;
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      border: none;
+      color: rgba(255, 255, 255, 0.75);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      opacity: 0.45;
+      cursor: pointer;
+    }
+    body.left-hand .clean-exit-btn { right: auto; left: 14px; }
+    body.clean-mode .clean-exit-btn { display: flex; }
+    body.clean-mode .top-bar,
+    body.clean-mode .side-rail,
+    body.clean-mode .meta-block,
+    body.clean-mode .vignette-top,
+    body.clean-mode .vignette-bottom {
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+
+    /* Minimal Bottom Info & Hairline Scrubber */
+    .bottom-hud {
+      position: absolute;
+      left: 14px;
+      right: 14px;
+      bottom: calc(var(--safe-bottom) + 6px);
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .meta-block {
+      max-width: calc(100% - 66px);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      transition: opacity 0.25s ease;
+    }
+    body.left-hand .meta-block {
+      margin-left: 64px;
+      align-items: flex-end;
+      text-align: right;
+    }
+
+    .meta-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .source-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 0.5px solid rgba(255, 255, 255, 0.2);
+      color: rgba(255, 255, 255, 0.94);
+    }
+    .source-chip.cloud {
+      background: rgba(79, 172, 254, 0.24);
+      border-color: rgba(120, 200, 255, 0.45);
+    }
+    .source-chip.muted-meta {
+      background: rgba(0, 0, 0, 0.34);
+      color: rgba(255, 255, 255, 0.72);
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .video-title {
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: rgba(255, 255, 255, 0.96);
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8);
+      display: -webkit-box;
+      -webkit-line-clamp: 1;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-all;
+    }
+
+    /* Hairline Scrubber that expands smoothly while dragging */
+    .scrubber-wrap {
+      pointer-events: auto;
+      padding: 10px 0 4px;
+      cursor: pointer;
+      touch-action: none;
+    }
+
+    .scrubber-track {
+      position: relative;
+      width: 100%;
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.26);
+      transition: height 0.18s ease, background 0.18s ease;
+    }
+    .scrubber-wrap.dragging .scrubber-track {
+      height: 6px;
+      background: rgba(255, 255, 255, 0.34);
+    }
+
+    .scrubber-fill {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.94);
+    }
+    .scrubber-wrap.dragging .scrubber-fill {
+      background: linear-gradient(90deg, #fff, #9fd8ff);
+      box-shadow: 0 0 12px rgba(255, 255, 255, 0.65);
+    }
+
+    .scrubber-thumb {
+      position: absolute;
+      top: 50%;
+      left: 0%;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #fff;
+      transform: translate(-50%, -50%) scale(0);
+      box-shadow: 0 0 10px rgba(255, 255, 255, 0.9);
+      transition: transform 0.16s ease;
+    }
+    .scrubber-wrap.dragging .scrubber-thumb {
+      transform: translate(-50%, -50%) scale(1.7);
+    }
+
+    /* Floating Indicators (Play/Pause, Speed, Scrub Bubble, Heart Burst, Toast) */
+    .center-play-badge {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%) scale(0.85);
+      width: 72px; height: 72px;
+      border-radius: 50%;
+      display: flex; align-items: center; justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 25;
+      transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .center-play-badge.show {
+      opacity: 1;
+      transform: translate(-50%, -50%) scale(1);
+    }
+
+    .heart-burst {
+      position: absolute;
+      pointer-events: none;
+      z-index: 60;
+      width: 86px;
+      height: 86px;
+      transform: translate(-50%, -50%) scale(0.3);
+      animation: heartPop 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+    @keyframes heartPop {
+      0%   { opacity: 0; transform: translate(-50%, -50%) scale(0.35) rotate(-10deg); }
+      28%  { opacity: 1; transform: translate(-50%, -55%) scale(1.18) rotate(4deg); }
+      65%  { opacity: 0.95; transform: translate(-50%, -70%) scale(1.0) rotate(0deg); }
+      100% { opacity: 0; transform: translate(-50%, -95%) scale(1.32) rotate(6deg); }
+    }
+
+    .speed-pill {
+      position: absolute;
+      top: calc(var(--safe-top) + 56px);
+      left: 50%;
+      transform: translateX(-50%) scale(0.9);
+      padding: 7px 16px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      display: flex; align-items: center; gap: 6px;
+      z-index: 70;
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.2s ease;
+    }
+    .speed-pill.show { opacity: 1; transform: translateX(-50%) scale(1); }
+
+    .scrub-bubble {
+      position: absolute;
+      bottom: calc(var(--safe-bottom) + 90px);
+      left: 50%;
+      transform: translateX(-50%) scale(0.92);
+      padding: 10px 22px;
+      border-radius: 999px;
+      font-size: 18px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      z-index: 70;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+      white-space: nowrap;
+    }
+    .scrub-bubble.show { opacity: 1; transform: translateX(-50%) scale(1); }
+
+    .toast {
+      position: absolute;
+      top: calc(var(--safe-top) + 56px);
+      left: 50%;
+      transform: translateX(-50%) translateY(-14px);
+      padding: 9px 18px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      z-index: 160;
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.26s ease;
+      white-space: nowrap;
+      max-width: 88vw;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    .empty-state {
+      position: absolute;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      padding: 32px;
+      text-align: center;
+      z-index: 20;
+    }
+    .empty-state.visible { display: flex; }
+
+    /* iOS 27 Control Center Bottom Sheet */
+    .sheet-backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.56);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      z-index: 120;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.24s ease;
+    }
+    .sheet-backdrop.open { opacity: 1; pointer-events: auto; }
+
+    .sheet-panel {
+      width: 100%;
+      max-width: 560px;
+      max-height: 84dvh;
+      border-radius: 30px 30px 0 0;
+      padding: 10px 18px calc(var(--safe-bottom) + 18px);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transform: translateY(100%);
+      transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+      overflow: hidden;
+    }
+    .sheet-backdrop.open .sheet-panel { transform: translateY(0); }
+
+    .sheet-handle {
+      width: 40px; height: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.32);
+      margin: 0 auto 2px;
+      flex-shrink: 0;
+    }
+
+    .sheet-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 3px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.08);
+      flex-shrink: 0;
+    }
+    .sheet-tab-btn {
+      border: none;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.68);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 6px;
+      border-radius: 13px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .sheet-tab-btn.active {
+      background: rgba(255, 255, 255, 0.20);
+      color: #fff;
+      box-shadow: inset 0 1px 0.5px rgba(255,255,255,0.35);
+    }
+
+    .sheet-body {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding-bottom: 6px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .tab-pane { display: none; flex-direction: column; gap: 12px; }
+    .tab-pane.active { display: flex; }
+
+    /* Control Center Quick Tiles (3x2) */
+    .tile-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 9px;
+    }
+    .cc-tile {
+      border: 0.5px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.08);
+      border-radius: 20px;
+      padding: 14px 8px;
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .cc-tile:active { transform: scale(0.94); }
+    .cc-tile.active {
+      background: linear-gradient(135deg, rgba(79, 172, 254, 0.36), rgba(0, 242, 254, 0.18));
+      border-color: rgba(120, 210, 255, 0.6);
+    }
+    .cc-tile.danger {
+      background: rgba(255, 55, 95, 0.16);
+      border-color: rgba(255, 90, 120, 0.4);
+      color: #ff8099;
+    }
+    .cc-tile span { font-size: 11px; font-weight: 600; }
+
+    .glass-card {
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      border-radius: 20px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: rgba(255, 255, 255, 0.72);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 8px;
+      border-top: 0.5px solid rgba(255, 255, 255, 0.10);
+    }
+    .setting-row:first-child { border-top: none; padding-top: 0; }
+    .setting-title { font-size: 13px; font-weight: 600; }
+    .setting-sub { font-size: 11px; color: rgba(255, 255, 255, 0.55); margin-top: 2px; }
+
+    .pill-btn {
+      border: 0.5px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .pill-btn:active { transform: scale(0.94); }
+    .pill-btn.accent {
+      background: linear-gradient(135deg, rgba(79, 172, 254, 0.45), rgba(0, 210, 255, 0.28));
+      border-color: rgba(120, 210, 255, 0.6);
+    }
+    .pill-btn.danger-soft {
+      background: rgba(255, 55, 95, 0.22);
+      border-color: rgba(255, 90, 120, 0.45);
+      color: #ff99ac;
+    }
+
+    .field-input {
+      width: 100%;
+      background: rgba(255, 255, 255, 0.08);
+      border: 0.5px solid rgba(255, 255, 255, 0.22);
+      border-radius: 12px;
+      padding: 9px 11px;
+      color: #fff;
+      font-size: 12px;
+      outline: none;
+    }
+    .field-input:focus { border-color: rgba(120, 210, 255, 0.75); }
+
+    .form-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row-flex { display: flex; gap: 8px; align-items: center; }
+
+    .list-box {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 28dvh;
+      overflow-y: auto;
+    }
+
+    .list-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.06);
+      font-size: 12px;
+    }
+    .list-item-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .list-item-title {
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .list-item-sub {
+      font-size: 10px;
+      color: rgba(255, 255, 255, 0.56);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .proxy-tag {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 600;
+      background: rgba(56, 239, 125, 0.18);
+      color: #7ef2a6;
+    }
+    .proxy-tag.direct {
+      background: rgba(255, 255, 255, 0.12);
+      color: rgba(255, 255, 255, 0.7);
+    }
+
+    .browser-box {
+      background: rgba(0, 0, 0, 0.32);
+      border: 0.5px solid rgba(120, 200, 255, 0.35);
+      border-radius: 16px;
+      padding: 11px;
+      display: none;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .browser-box.open { display: flex; }
+
+    .danger-btn {
+      width: 100%;
+      border: none;
+      padding: 13px;
+      border-radius: 18px;
+      background: linear-gradient(135deg, #ff375f 0%, #ff1e42 100%);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+      box-shadow: 0 10px 26px rgba(255, 55, 95, 0.38);
+      cursor: pointer;
+    }
+    .danger-btn:disabled { opacity: 0.38; pointer-events: none; }
+
+    /* Full-UI Rotated Landscape Mode (Right-hand: CW +90deg | Left-hand: CCW -90deg) */
+    @media (orientation: portrait) {
+      body.landscape-mode #appStage {
+        width: 100dvh;
+        height: 100vw;
+        transform: rotate(90deg) translateY(-100vw);
+        transform-origin: top left;
+      }
+      body.landscape-mode.left-hand #appStage {
+        width: 100dvh;
+        height: 100vw;
+        transform: rotate(-90deg) translateX(-100dvh);
+        transform-origin: top left;
+      }
+      body.landscape-mode #feed {
+        overflow-y: hidden !important;
+        scroll-snap-type: none !important;
+      }
+      body.landscape-mode .top-bar {
+        top: 10px;
+        left: calc(var(--safe-top) + 12px);
+        right: calc(var(--safe-bottom) + 12px);
+      }
+      body.landscape-mode .side-rail {
+        bottom: auto;
+        top: 50%;
+        transform: translateY(-50%);
+        right: calc(var(--safe-bottom) + 14px);
+        gap: 12px;
+      }
+      body.landscape-mode.left-hand .side-rail {
+        right: auto;
+        left: calc(var(--safe-bottom) + 14px);
+      }
+      body.landscape-mode .rail-icon-wrap { width: 38px; height: 38px; }
+      body.landscape-mode .g-icon { width: 19px; height: 19px; }
+      body.landscape-mode .bottom-hud {
+        bottom: 6px;
+        left: calc(var(--safe-top) + 14px);
+        right: calc(var(--safe-bottom) + 14px);
+      }
+      body.landscape-mode .sheet-panel { max-height: 90%; }
+    }
+  </style>
+</head>
+<body>
+<div id="appStage">
+  <div class="vignette-top"></div>
+  <div class="vignette-bottom"></div>
+
+  <!-- Minimalist iOS 27 Top Bar -->
+  <div class="top-bar">
+    <div class="top-capsule liquid-glass">
+      <button class="seg-btn active" data-filter="unwatched" onclick="setFilter('unwatched')">未看</button>
+      <button class="seg-btn" data-filter="favorite" onclick="setFilter('favorite')">收藏</button>
+      <button class="seg-btn" data-filter="all" onclick="setFilter('all')">全部</button>
+    </div>
+
+    <button class="top-corner-btn liquid-glass" onclick="openSheet('sources')" title="片源与网盘">
+      <svg class="g-icon g-icon-sm" viewBox="0 0 24 24"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+      <span class="dot-badge" id="watchedBadge">0</span>
+    </button>
+  </div>
+
+  <!-- Status Pills & Toast -->
+  <div class="speed-pill liquid-glass" id="speedPill">
+    <svg class="g-icon g-icon-xs" viewBox="0 0 24 24"><polygon points="13 19 22 12 13 5 13 19" fill="#fff"/><polygon points="2 19 11 12 2 5 2 19" fill="#fff"/></svg>
+    <span id="speedPillText">2.0x 快进中</span>
+  </div>
+  <div class="toast liquid-glass" id="toast"></div>
+  <div class="scrub-bubble liquid-glass" id="scrubBubble">00:00 / 00:00</div>
+
+  <!-- Empty State -->
+  <div class="empty-state" id="emptyState">
+    <div class="liquid-glass" style="width:68px;height:68px;border-radius:50%;display:flex;align-items:center;justify-content:center;">
+      <svg class="g-icon" style="width:30px;height:30px;" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+    </div>
+    <div style="font-size:17px;font-weight:700;" id="emptyTitle">当前列表没有可播放的视频</div>
+    <div style="font-size:13px;color:rgba(255,255,255,0.62);" id="emptyDesc">可切换顶部标签，或添加本地/网盘视频目录</div>
+    <div style="display:flex;gap:10px;margin-top:4px;">
+      <button class="pill-btn" onclick="setFilter('all')">查看全部</button>
+      <button class="pill-btn accent" onclick="openSheet('sources')">配置片源与网盘</button>
+    </div>
+  </div>
+
+  <!-- Main Vertical Video Feed -->
+  <div id="feed"></div>
+
+  <!-- Minimalist 4-Glyph Floating Side Rail -->
+  <div class="side-rail" id="sideRail">
+    <button class="rail-btn" id="favBtn" onclick="toggleCurrentFavorite()">
+      <div class="rail-icon-wrap">
+        <svg class="g-icon" viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+      </div>
+      <span class="rail-label" id="favLabel">收藏</span>
+    </button>
+
+    <button class="rail-btn muted-active" id="muteBtn" onclick="toggleMute()">
+      <div class="rail-icon-wrap">
+        <svg class="g-icon" id="muteSvg" viewBox="0 0 24 24"></svg>
+      </div>
+      <span class="rail-label" id="muteLabel">静音</span>
+    </button>
+
+    <button class="rail-btn" id="landscapeBtn" onclick="toggleLandscapeMode()">
+      <div class="rail-icon-wrap">
+        <svg class="g-icon" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="3"/><path d="M9 12h6"/></svg>
+      </div>
+      <span class="rail-label" id="landscapeLabel">横屏</span>
+    </button>
+
+    <button class="rail-btn" onclick="openSheet('controls')">
+      <div class="rail-icon-wrap">
+        <svg class="g-icon" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="#fff"/><circle cx="12" cy="12" r="1.6" fill="#fff"/><circle cx="19" cy="12" r="1.6" fill="#fff"/></svg>
+      </div>
+      <span class="rail-label">更多</span>
+    </button>
+  </div>
+
+  <!-- Restore button when in Pure Clean Mode -->
+  <button class="clean-exit-btn liquid-glass" onclick="toggleCleanMode()" title="退出清爽模式">
+    <svg class="g-icon g-icon-sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+  </button>
+
+  <!-- Minimal Bottom Info + Hairline Scrubber -->
+  <div class="bottom-hud" id="bottomHud">
+    <div class="meta-block">
+      <div class="meta-pills">
+        <span class="source-chip" id="sourceChip">本地</span>
+        <span class="source-chip muted-meta" id="posChip">0 / 0</span>
+        <span class="source-chip muted-meta" id="timeChip">00:00 / 00:00</span>
+      </div>
+      <div class="video-title" id="videoTitle">加载中...</div>
+    </div>
+
+    <div class="scrubber-wrap" id="scrubber">
+      <div class="scrubber-track">
+        <div class="scrubber-fill" id="scrubberFill"></div>
+        <div class="scrubber-thumb" id="scrubberThumb"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- iOS 27 Control Center Liquid Glass Sheet -->
+  <div class="sheet-backdrop" id="sheetBackdrop" onclick="if(event.target===this)closeSheet()">
+    <div class="sheet-panel liquid-sheet">
+      <div class="sheet-handle"></div>
+
+      <div class="sheet-tabs">
+        <button class="sheet-tab-btn active" data-tab="controls" onclick="switchSheetTab('controls')">控制中心</button>
+        <button class="sheet-tab-btn" data-tab="sources" onclick="switchSheetTab('sources')">片源与网盘</button>
+        <button class="sheet-tab-btn" data-tab="cleanup" onclick="switchSheetTab('cleanup')">清理已看</button>
+      </div>
+
+      <div class="sheet-body">
+        <!-- TAB 1: Control Center -->
+        <div class="tab-pane active" id="pane-controls">
+          <div class="tile-grid">
+            <button class="cc-tile" id="tileClean" onclick="toggleCleanMode(); closeSheet();">
+              <svg class="g-icon g-icon-sm" viewBox="0 0 24 24"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              <span id="tileCleanLabel">清爽纯享</span>
+            </button>
+            <button class="cc-tile" id="tileFit" onclick="toggleFitMode()">
+              <svg class="g-icon g-icon-sm" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+              <span id="tileFitLabel">自适应</span>
+            </button>
+            <button class="cc-tile" onclick="reshuffleNow(); closeSheet();">
+              <svg class="g-icon g-icon-sm" viewBox="0 0 24 24"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+              <span>换一批</span>
+            </button>
+            <button class="cc-tile" id="tileWatched" onclick="toggleCurrentWatched()">
+              <svg class="g-icon g-icon-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+              <span id="tileWatchedLabel">标记已看</span>
+            </button>
+            <button class="cc-tile" id="tileSmooth" onclick="toggleSmoothMode()">
+              <svg class="g-icon g-icon-sm" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span id="tileSmoothLabel">原画直出</span>
+            </button>
+            <button class="cc-tile danger" onclick="deleteCurrentVideo()">
+              <svg class="g-icon g-icon-sm" style="stroke:#ff8099" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              <span>删除当前</span>
+            </button>
+          </div>
+
+          <div class="glass-card">
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">列表筛选</div>
+                <div class="setting-sub">可快速查看「已看」列表</div>
+              </div>
+              <div class="row-flex">
+                <button class="pill-btn" onclick="setFilter('watched'); closeSheet();">只看已看</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">跨源播放顺序</div>
+                <div class="setting-sub">本地与网盘所有目录混合随机</div>
+              </div>
+              <button class="pill-btn" id="drawerOrderBtn" onclick="cyclePlayOrder()">完全随机</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">禁止已播视频重复</div>
+                <div class="setting-sub">本次刷过的与已看视频不再重复出现</div>
+              </div>
+              <button class="pill-btn accent" id="drawerNoRepeatBtn" onclick="toggleNoRepeat()">已开启</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">单手模式</div>
+                <div class="setting-sub">切换侧边交互栏与横屏旋转方向</div>
+              </div>
+              <button class="pill-btn" id="drawerHandBtn" onclick="toggleHandMode()">右手模式</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">长按快进倍速</div>
+                <div class="setting-sub">按住屏幕不放时的播放倍率</div>
+              </div>
+              <button class="pill-btn accent" id="drawerSpeedBtn" onclick="cycleLongPressSpeed()">2.0x</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: Sources & Rclone Cloud Drives -->
+        <div class="tab-pane" id="pane-sources">
+          <!-- Rclone Configs -->
+          <div class="glass-card">
+            <div class="card-title">
+              <span>☁️ Rclone 网盘配置（支持每份配置独立代理）</span>
+              <button class="pill-btn" onclick="detectLocalRclone()">自动探测</button>
+            </div>
+            <div id="detectedConfBar" style="display:none;flex-wrap:wrap;gap:6px;"></div>
+
+            <div class="form-grid" id="rcForm">
+              <input type="hidden" id="rcEditId" />
+              <div class="row-flex">
+                <input class="field-input" id="rcName" placeholder="配置名称 (如: 海外GDrive / 阿里直连)" />
+                <input class="field-input" id="rcProxy" placeholder="独立代理 (留空=直连, 如 http://127.0.0.1:7890)" />
+              </div>
+              <input class="field-input" id="rcConfPath" placeholder="rclone.conf 完整路径 (如 C:\rclone\rclone.conf)" />
+              <div class="row-flex">
+                <input class="field-input" id="rcExePath" placeholder="可选: 自定义 rclone.exe 路径 (留空自动使用系统 rclone)" />
+                <button class="pill-btn accent" id="rcSaveBtn" onclick="saveRcloneConfig()">添加配置</button>
+              </div>
+            </div>
+
+            <div class="list-box" id="rcConfigList"></div>
+
+            <!-- Cloud Remote & Folder Browser -->
+            <div class="browser-box" id="rcBrowserBox">
+              <div class="card-title">
+                <span id="rcBrowserTitle">浏览网盘目录</span>
+                <button class="pill-btn" onclick="closeCloudBrowser()">收起</button>
+              </div>
+              <div id="rcRemoteChips" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+              <div class="row-flex" style="justify-content:space-between;">
+                <div style="font-size:11px;color:rgba(255,255,255,0.75);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" id="rcCurrentPath">/</div>
+                <div class="row-flex">
+                  <button class="pill-btn" id="rcUpBtn" onclick="browseCloudUp()">上级</button>
+                  <button class="pill-btn accent" id="rcAddCurBtn" onclick="addCurrentCloudSource()">添加此目录</button>
+                </div>
+              </div>
+              <div class="list-box" id="rcBrowseList" style="max-height:20dvh;"></div>
+            </div>
+          </div>
+
+          <!-- Active Cloud Directories -->
+          <div class="glass-card">
+            <div class="card-title">
+              <span>已选网盘视频目录</span>
+              <button class="pill-btn accent" onclick="rescanCloudNow()">刷新网盘视频</button>
+            </div>
+            <div class="list-box" id="rcSourceList"></div>
+          </div>
+
+          <!-- Local Directories -->
+          <div class="glass-card">
+            <div class="card-title">
+              <span>📁 本地电脑视频目录</span>
+              <button class="pill-btn" onclick="rescanServer()">扫描本地</button>
+            </div>
+            <div class="list-box" id="dirList"></div>
+            <div class="row-flex">
+              <input type="text" class="field-input" id="dirInput" placeholder="输入本地目录 如 D:\Videos" />
+              <button class="pill-btn accent" onclick="addServerDir()">添加</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: Cleanup -->
+        <div class="tab-pane" id="pane-cleanup">
+          <div class="glass-card">
+            <div class="setting-row">
+              <div>
+                <div class="setting-sub">可清理的已看视频（含本地与网盘 · 收藏自动保护）</div>
+                <div style="font-size:17px;font-weight:700;margin-top:3px;" id="drawerStatsText">0 个视频 (0 MB)</div>
+              </div>
+              <button class="pill-btn" onclick="rescanAll()">全部重扫</button>
+            </div>
+            <div class="list-box" id="watchedList"></div>
+            <button class="danger-btn" id="deleteAllBtn" onclick="deleteAllWatched()">
+              一键永久删除所有已看视频（本地 + 网盘，不含收藏）
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  const SVG_SPEAKER_ON = '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>';
+  const SVG_SPEAKER_MUTED = '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>';
+  const SVG_PLAY = '<svg class="g-icon" style="width:30px;height:30px;margin-left:3px;fill:rgba(255,255,255,0.92);" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+
+  let allVideos = [];
+  let rootDirs = [];
+  let rcloneConfigs = [];
+  let rcloneSources = [];
+  let feedVideos = [];
+  let currentIndex = 0;
+  let currentFilter = localStorage.getItem('sp_filter') || 'unwatched';
+  let playOrder = localStorage.getItem('sp_playOrder') || 'random';
+  let forbidRepeat = localStorage.getItem('sp_forbidRepeat') !== '0';
+  let sessionPlayedIds = new Set();
+
+  // Always muted by default on launch
+  let isMuted = true;
+  let handMode = localStorage.getItem('sp_handMode') || 'right';
+  let longPressSpeed = parseFloat(localStorage.getItem('sp_longPressSpeed')) || 2.0;
+  let isCoverMode = localStorage.getItem('sp_coverMode') === '1';
+  let isCleanMode = localStorage.getItem('sp_cleanMode') === '1';
+  let isLandscapeMode = localStorage.getItem('sp_landscapeMode') === '1';
+  let hasFFmpeg = false;
+  let isDragging = false;
+  let lastSeekCall = 0;
+  let smoothVideoIds = new Set();
+
+  // Cloud browser state
+  let browseCfgId = '';
+  let browseCfgName = '';
+  let browseRemote = '';
+  let browsePath = '';
+
+  const videoPool = [0, 1, 2].map(() => {
+    const video = document.createElement('video');
+    video.playsInline = true;
+    video.setAttribute('playsinline', 'true');
+    video.setAttribute('webkit-playsinline', 'true');
+    video.loop = true;
+    video.muted = true;
+
+    video.addEventListener('error', () => {
+      const i = Number(video.dataset.slideIndex);
+      const item = feedVideos[i];
+      if (item && hasFFmpeg && video.dataset.hlsFallback === '0') {
+        video.dataset.hlsFallback = '1';
+        video.src = `/api/hls/${item.id}/index.m3u8`;
+        if (i === currentIndex) video.play().catch(() => {});
+      }
+    });
+
+    video.addEventListener('timeupdate', () => {
+      const i = Number(video.dataset.slideIndex);
+      if (i === currentIndex && !isDragging) {
+        const item = feedVideos[i];
+        updateProgressUI(video.currentTime, video.duration || (item && item.duration) || 0);
+      }
+    });
+
+    video.addEventListener('loadedmetadata', () => {
+      const i = Number(video.dataset.slideIndex);
+      if (i === currentIndex) {
+        const item = feedVideos[i];
+        updateProgressUI(video.currentTime, video.duration || (item && item.duration) || 0);
+      }
+    });
+
+    return video;
+  });
+
+  const feedEl = document.getElementById('feed');
+  const scrubberEl = document.getElementById('scrubber');
+  const scrubberFill = document.getElementById('scrubberFill');
+  const scrubberThumb = document.getElementById('scrubberThumb');
+  const scrubBubble = document.getElementById('scrubBubble');
+
+  async function init() {
+    updateMuteUI();
+    syncSettingsUI();
+    await fetchVideos();
+    setupScrollObserver();
+    setupScrubberEvents();
+    setupGlobalGestures();
+    setInterval(syncNewVideos, 4000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) syncNewVideos();
+    });
+    if (location.hash === '#cloud') {
+      openSheet('sources');
+      detectLocalRclone();
+    }
+  }
+
+  async function fetchVideos(quick = false) {
+    try {
+      const res = await fetch('/api/videos?t=' + Date.now() + (quick ? '&quick=1' : ''), { cache: 'no-store' });
+      const data = await res.json();
+      allVideos = data.videos || [];
+      rootDirs = data.rootDirs || [];
+      rcloneConfigs = data.rcloneConfigs || [];
+      rcloneSources = data.rcloneSources || [];
+      hasFFmpeg = !!data.hasFfmpeg;
+      updateWatchedBadge();
+      rebuildFeed(true);
+    } catch (e) {
+      showToast('连接服务端失败，请检查网络');
+    }
+  }
+
+  async function syncNewVideos() {
+    try {
+      const res = await fetch('/api/videos?quick=1&t=' + Date.now(), { cache: 'no-store' });
+      const data = await res.json();
+      const incoming = data.videos || [];
+      rootDirs = data.rootDirs || [];
+      rcloneConfigs = data.rcloneConfigs || [];
+      rcloneSources = data.rcloneSources || [];
+      hasFFmpeg = !!data.hasFfmpeg;
+
+      const oldIds = new Set(allVideos.map(v => v.id));
+      const changed = incoming.length !== allVideos.length || incoming.some(v => !oldIds.has(v.id));
+      if (!changed) return;
+
+      allVideos = incoming;
+      updateWatchedBadge();
+      if (feedVideos.length === 0 && allVideos.length > 0) {
+        rebuildFeed(true);
+      }
+    } catch (_) {}
+  }
+
+  function shuffleArray(arr) {
+    const a = arr.slice();
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+
+  function rebuildFeed(resetIndex) {
+    let list = allVideos.filter(v => {
+      if (currentFilter === 'unwatched') return !v.watched;
+      if (currentFilter === 'favorite') return !!v.favorite;
+      if (currentFilter === 'watched') return !!v.watched;
+      return true;
+    });
+
+    if (forbidRepeat && currentFilter !== 'favorite' && currentFilter !== 'watched') {
+      list = list.filter(v => !sessionPlayedIds.has(v.id));
+    }
+
+    if (playOrder === 'random') {
+      list = shuffleArray(list);
+    } else if (playOrder === 'oldest') {
+      list = list.slice().sort((a, b) => a.modTime - b.modTime);
+    } else {
+      list = list.slice().sort((a, b) => b.modTime - a.modTime);
+    }
+
+    feedVideos = list;
+    if (resetIndex) currentIndex = 0;
+    if (currentIndex >= feedVideos.length) currentIndex = Math.max(0, feedVideos.length - 1);
+
+    renderSlides();
+    updateTopTabsUI();
+  }
+
+  function renderSlides() {
+    feedEl.innerHTML = '';
+    const emptyEl = document.getElementById('emptyState');
+    if (feedVideos.length === 0) {
+      emptyEl.classList.add('visible');
+      videoPool.forEach(v => { v.pause(); v.removeAttribute('src'); v.load(); });
+      document.getElementById('videoTitle').textContent = '暂无可播放视频';
+      document.getElementById('posChip').textContent = '0 / 0';
+      return;
+    }
+    emptyEl.classList.remove('visible');
+
+    const frag = document.createDocumentFragment();
+    feedVideos.forEach((item, idx) => {
+      const slide = document.createElement('div');
+      slide.className = 'slide' + (isCoverMode ? ' cover-mode' : '');
+      slide.dataset.index = idx;
+
+      const playBadge = document.createElement('div');
+      playBadge.className = 'center-play-badge liquid-glass';
+      playBadge.innerHTML = SVG_PLAY;
+      slide.appendChild(playBadge);
+      frag.appendChild(slide);
+    });
+    feedEl.appendChild(frag);
+    feedEl.scrollTop = currentIndex * feedEl.clientHeight;
+    activateSlide(currentIndex, false);
+  }
+
+  function getStreamSrc(item) {
+    const forceSmooth = smoothVideoIds.has(item.id);
+    if (forceSmooth && hasFFmpeg) {
+      return { src: `/api/hls/${item.id}/index.m3u8?mode=transcode`, hls: true };
+    }
+    if (item.needsHls && hasFFmpeg) {
+      return { src: `/api/hls/${item.id}/index.m3u8`, hls: true };
+    }
+    return { src: `/api/stream/${item.id}`, hls: false };
+  }
+
+  function bindVideoToSlide(poolIdx, slideIdx) {
+    const video = videoPool[poolIdx];
+    const item = feedVideos[slideIdx];
+    const slide = feedEl.children[slideIdx];
+    if (!item || !slide) {
+      video.pause();
+      if (video.parentNode) video.parentNode.removeChild(video);
+      video.dataset.slideIndex = '-1';
+      return;
+    }
+
+    const { src, hls } = getStreamSrc(item);
+    const same = video.dataset.videoId === item.id && video.dataset.streamSrc === src;
+    if (video.parentNode !== slide) {
+      slide.insertBefore(video, slide.firstChild);
+    }
+    video.dataset.slideIndex = String(slideIdx);
+    video.muted = isMuted;
+
+    if (!same) {
+      video.dataset.videoId = item.id;
+      video.dataset.streamSrc = src;
+      video.dataset.hlsFallback = hls ? '1' : '0';
+      video.src = src;
+      video.load();
+    }
+  }
+
+  function activateSlide(idx, markPreviousWatched) {
+    if (feedVideos.length === 0) return;
+    const prevItem = feedVideos[currentIndex];
+    if (markPreviousWatched && prevItem && idx !== currentIndex) {
+      markWatched(prevItem.id, true);
+      sessionPlayedIds.add(prevItem.id);
+    }
+    currentIndex = Math.max(0, Math.min(idx, feedVideos.length - 1));
+
+    const prevIdx = currentIndex - 1;
+    const nextIdx = currentIndex + 1;
+
+    bindVideoToSlide(currentIndex % 3, currentIndex);
+    if (prevIdx >= 0) bindVideoToSlide(prevIdx % 3, prevIdx);
+    if (nextIdx < feedVideos.length) bindVideoToSlide(nextIdx % 3, nextIdx);
+
+    videoPool.forEach(v => {
+      const si = Number(v.dataset.slideIndex);
+      if (si === currentIndex) {
+        v.muted = isMuted;
+        v.playbackRate = 1.0;
+        v.play().catch(() => {});
+        const slide = feedEl.children[si];
+        if (slide) {
+          const badge = slide.querySelector('.center-play-badge');
+          if (badge) badge.classList.remove('show');
+        }
+      } else {
+        v.pause();
+      }
+    });
+
+    updateCurrentHUD();
+  }
+
+  function getActiveVideo() {
+    return videoPool.find(v => Number(v.dataset.slideIndex) === currentIndex) || null;
+  }
+
+  function updateCurrentHUD() {
+    const item = feedVideos[currentIndex];
+    if (!item) return;
+
+    const srcChip = document.getElementById('sourceChip');
+    if (item.sourceType === 'rclone') {
+      srcChip.className = 'source-chip cloud';
+      srcChip.textContent = '☁️ ' + (item.folder || item.sourceLabel || '网盘');
+    } else {
+      srcChip.className = 'source-chip';
+      srcChip.textContent = '📁 ' + (item.folder || '本地');
+    }
+
+    document.getElementById('posChip').textContent = `${currentIndex + 1} / ${feedVideos.length}`;
+    document.getElementById('videoTitle').textContent = item.name;
+
+    const favBtn = document.getElementById('favBtn');
+    favBtn.classList.toggle('fav-active', !!item.favorite);
+    document.getElementById('favLabel').textContent = item.favorite ? '已收藏' : '收藏';
+
+    const tileW = document.getElementById('tileWatched');
+    tileW.classList.toggle('active', !!item.watched);
+    document.getElementById('tileWatchedLabel').textContent = item.watched ? '已看' : '标为已看';
+
+    const isSmooth = smoothVideoIds.has(item.id);
+    document.getElementById('tileSmooth').classList.toggle('active', isSmooth);
+    document.getElementById('tileSmoothLabel').textContent = isSmooth ? '1080p流畅' : '原画直出';
+
+    const v = getActiveVideo();
+    updateProgressUI(v ? v.currentTime : 0, (v && v.duration) || item.duration || 0);
+  }
+
+  function formatTime(sec) {
+    if (!sec || !isFinite(sec) || sec < 0) return '00:00';
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return '0 MB';
+    const gb = bytes / (1024 * 1024 * 1024);
+    if (gb >= 1) return gb.toFixed(2) + ' GB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  function updateProgressUI(cur, dur) {
+    const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
+    scrubberFill.style.width = pct + '%';
+    scrubberThumb.style.left = pct + '%';
+    document.getElementById('timeChip').textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+  }
+
+  function setupScrollObserver() {
+    let scrollTimer = null;
+    feedEl.addEventListener('scroll', () => {
+      if (isLandscapeMode && window.innerHeight > window.innerWidth) return;
+      clearTimeout(scrollTimer);
+      scrollTimer = setTimeout(() => {
+        const h = feedEl.clientHeight || 1;
+        const idx = Math.round(feedEl.scrollTop / h);
+        if (idx !== currentIndex && idx >= 0 && idx < feedVideos.length) {
+          activateSlide(idx, true);
+        }
+      }, 90);
+    }, { passive: true });
+  }
+
+  function setupScrubberEvents() {
+    const calcProgress = (clientX, clientY) => {
+      const rect = scrubberEl.getBoundingClientRect();
+      if (isLandscapeMode && window.innerHeight > window.innerWidth) {
+        const ratio = handMode === 'left'
+          ? (rect.bottom - clientY) / (rect.height || 1)
+          : (clientY - rect.top) / (rect.height || 1);
+        return Math.max(0, Math.min(1, ratio));
+      }
+      return Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
+    };
+
+    const seekToRatio = (ratio, final) => {
+      const v = getActiveVideo();
+      const item = feedVideos[currentIndex];
+      const dur = (v && v.duration) || (item && item.duration) || 0;
+      if (!dur || !v) return;
+      const target = ratio * dur;
+      updateProgressUI(target, dur);
+      scrubBubble.textContent = `${formatTime(target)} / ${formatTime(dur)}`;
+      scrubBubble.classList.add('show');
+      const now = Date.now();
+      if (final || now - lastSeekCall > 110) {
+        lastSeekCall = now;
+        try { v.currentTime = target; } catch (_) {}
+      }
+    };
+
+    const start = (x, y) => { isDragging = true; scrubberEl.classList.add('dragging'); seekToRatio(calcProgress(x, y), false); };
+    const move = (x, y) => { if (isDragging) seekToRatio(calcProgress(x, y), false); };
+    const end = (x, y) => {
+      if (!isDragging) return;
+      seekToRatio(calcProgress(x, y), true);
+      isDragging = false;
+      scrubberEl.classList.remove('dragging');
+      scrubBubble.classList.remove('show');
+    };
+
+    scrubberEl.addEventListener('touchstart', e => { e.stopPropagation(); start(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+    scrubberEl.addEventListener('touchmove', e => { e.stopPropagation(); move(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+    scrubberEl.addEventListener('touchend', e => { e.stopPropagation(); const t = e.changedTouches[0]; end(t.clientX, t.clientY); });
+    scrubberEl.addEventListener('mousedown', e => { start(e.clientX, e.clientY); });
+    window.addEventListener('mousemove', e => { if (isDragging) move(e.clientX, e.clientY); });
+    window.addEventListener('mouseup', e => { if (isDragging) end(e.clientX, e.clientY); });
+  }
+
+  function setupGlobalGestures() {
+    let startX = 0, startY = 0, startTime = 0, mode = null;
+    let baseVideoTime = 0, baseVideoDur = 0, targetSeek = 0;
+    let longPressTimer = null, isSpeeding = false;
+    let lastTapTime = 0, singleTapTimer = null, lastTouchEndAt = 0;
+
+    const mapDelta = (rawDx, rawDy) => {
+      if (isLandscapeMode && window.innerHeight > window.innerWidth) {
+        return handMode === 'left'
+          ? { dx: -rawDy, dy: rawDx }
+          : { dx: rawDy, dy: -rawDx };
+      }
+      return { dx: rawDx, dy: rawDy };
+    };
+
+    feedEl.addEventListener('touchstart', e => {
+      if (e.touches.length !== 1) return;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startTime = Date.now();
+      mode = null;
+      isSpeeding = false;
+
+      clearTimeout(longPressTimer);
+      longPressTimer = setTimeout(() => {
+        const v = getActiveVideo();
+        if (v && !v.paused && mode === null) {
+          isSpeeding = true;
+          v.playbackRate = longPressSpeed;
+          document.getElementById('speedPillText').textContent = `${longPressSpeed.toFixed(1)}x 快进中`;
+          document.getElementById('speedPill').classList.add('show');
+        }
+      }, 380);
+    }, { passive: true });
+
+    feedEl.addEventListener('touchmove', e => {
+      if (e.touches.length !== 1) return;
+      const { dx, dy } = mapDelta(e.touches[0].clientX - startX, e.touches[0].clientY - startY);
+      if (Math.hypot(dx, dy) > 10) clearTimeout(longPressTimer);
+
+      if (isSpeeding) return;
+
+      if (!mode && (Math.abs(dx) > 16 || Math.abs(dy) > 16)) {
+        if (Math.abs(dx) > Math.abs(dy) * 1.25) {
+          mode = 'seek';
+          isDragging = true;
+          scrubberEl.classList.add('dragging');
+          const v = getActiveVideo();
+          const item = feedVideos[currentIndex];
+          baseVideoTime = v ? v.currentTime : 0;
+          baseVideoDur = (v && v.duration) || (item && item.duration) || 0;
+          targetSeek = baseVideoTime;
+        } else {
+          mode = 'scroll';
+        }
+      }
+
+      if (mode === 'seek' && baseVideoDur > 0) {
+        e.preventDefault();
+        const span = Math.min(baseVideoDur, Math.max(45, baseVideoDur * 0.45));
+        const deltaSec = (dx / (window.innerWidth || 390)) * span;
+        targetSeek = Math.max(0, Math.min(baseVideoDur, baseVideoTime + deltaSec));
+        updateProgressUI(targetSeek, baseVideoDur);
+        const sign = deltaSec >= 0 ? '+' : '';
+        scrubBubble.textContent = `${formatTime(targetSeek)} / ${formatTime(baseVideoDur)} (${sign}${Math.round(deltaSec)}s)`;
+        scrubBubble.classList.add('show');
+        const now = Date.now();
+        const v = getActiveVideo();
+        if (v && now - lastSeekCall > 130) {
+          lastSeekCall = now;
+          try { v.currentTime = targetSeek; } catch (_) {}
+        }
+      }
+    }, { passive: false });
+
+    feedEl.addEventListener('touchend', e => {
+      lastTouchEndAt = Date.now();
+      clearTimeout(longPressTimer);
+      if (isSpeeding) {
+        isSpeeding = false;
+        const v = getActiveVideo();
+        if (v) v.playbackRate = 1.0;
+        document.getElementById('speedPill').classList.remove('show');
+        return;
+      }
+
+      if (mode === 'seek') {
+        const v = getActiveVideo();
+        if (v && baseVideoDur > 0) {
+          try { v.currentTime = targetSeek; } catch (_) {}
+        }
+        isDragging = false;
+        scrubberEl.classList.remove('dragging');
+        scrubBubble.classList.remove('show');
+        return;
+      }
+
+      // Landscape manual vertical swipe paging
+      if (mode === 'scroll' && isLandscapeMode && window.innerHeight > window.innerWidth) {
+        const t = e.changedTouches[0];
+        const { dy } = mapDelta(t.clientX - startX, t.clientY - startY);
+        if (dy < -45 && currentIndex < feedVideos.length - 1) {
+          goToSlide(currentIndex + 1, true);
+        } else if (dy > 45 && currentIndex > 0) {
+          goToSlide(currentIndex - 1, true);
+        }
+        return;
+      }
+
+      // Tap / Double-tap
+      const t = e.changedTouches[0];
+      if (!mode && Date.now() - startTime < 260 && Math.hypot(t.clientX - startX, t.clientY - startY) < 12) {
+        const now = Date.now();
+        if (now - lastTapTime < 280) {
+          clearTimeout(singleTapTimer);
+          lastTapTime = 0;
+          spawnHeartBurst(t.clientX, t.clientY);
+          const item = feedVideos[currentIndex];
+          if (item && !item.favorite) toggleCurrentFavorite();
+        } else {
+          lastTapTime = now;
+          singleTapTimer = setTimeout(() => { togglePlayPause(); }, 260);
+        }
+      }
+    });
+
+    // Desktop mouse click play/pause (strictly ignore synthetic click events after touch)
+    feedEl.addEventListener('click', e => {
+      if (Date.now() - lastTouchEndAt < 800) return;
+      if (e.pointerType && e.pointerType !== 'mouse') return;
+      togglePlayPause();
+    });
+    window.addEventListener('keydown', e => {
+      if (document.getElementById('sheetBackdrop').classList.contains('open')) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); goToSlide(currentIndex + 1, true); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); goToSlide(currentIndex - 1, true); }
+      else if (e.key === ' ') { e.preventDefault(); togglePlayPause(); }
+      else if (e.key === 'ArrowRight') { const v = getActiveVideo(); if (v) v.currentTime += 5; }
+      else if (e.key === 'ArrowLeft') { const v = getActiveVideo(); if (v) v.currentTime = Math.max(0, v.currentTime - 5); }
+    });
+  }
+
+  function spawnHeartBurst(x, y) {
+    const el = document.createElement('div');
+    el.className = 'heart-burst';
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    el.innerHTML = '<svg viewBox="0 0 24 24" style="width:100%;height:100%;fill:#ff375f;filter:drop-shadow(0 0 18px rgba(255,55,95,0.85));"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>';
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 750);
+  }
+
+  function goToSlide(idx, markPrev) {
+    if (idx < 0 || idx >= feedVideos.length) return;
+    feedEl.scrollTo({ top: idx * feedEl.clientHeight, behavior: 'smooth' });
+    activateSlide(idx, markPrev);
+  }
+
+  function togglePlayPause() {
+    const v = getActiveVideo();
+    const slide = feedEl.children[currentIndex];
+    if (!v || !slide) return;
+    const badge = slide.querySelector('.center-play-badge');
+    if (v.paused) {
+      v.play().catch(() => {});
+      if (badge) badge.classList.remove('show');
+    } else {
+      v.pause();
+      if (badge) badge.classList.add('show');
+    }
+  }
+
+  function toggleMute() {
+    isMuted = !isMuted;
+    videoPool.forEach(v => { v.muted = isMuted; });
+    const v = getActiveVideo();
+    if (v && v.paused) v.play().catch(() => {});
+    updateMuteUI();
+  }
+
+  function updateMuteUI() {
+    document.getElementById('muteSvg').innerHTML = isMuted ? SVG_SPEAKER_MUTED : SVG_SPEAKER_ON;
+    document.getElementById('muteLabel').textContent = isMuted ? '静音' : '有声';
+    document.getElementById('muteBtn').classList.toggle('muted-active', isMuted);
+  }
+
+  function setFilter(f) {
+    currentFilter = f;
+    localStorage.setItem('sp_filter', f);
+    rebuildFeed(true);
+  }
+
+  function updateTopTabsUI() {
+    document.querySelectorAll('.seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.filter === currentFilter);
+    });
+  }
+
+  async function markWatched(id, watched) {
+    const item = allVideos.find(v => v.id === id);
+    if (item) item.watched = watched;
+    updateWatchedBadge();
+    try {
+      await fetch('/api/watched', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, watched })
+      });
+    } catch (_) {}
+  }
+
+  async function toggleCurrentWatched() {
+    const item = feedVideos[currentIndex];
+    if (!item) return;
+    await markWatched(item.id, !item.watched);
+    updateCurrentHUD();
+    showToast(item.watched ? '已标记为已看' : '已取消已看标记');
+  }
+
+  async function toggleCurrentFavorite() {
+    const item = feedVideos[currentIndex];
+    if (!item) return;
+    item.favorite = !item.favorite;
+    const orig = allVideos.find(v => v.id === item.id);
+    if (orig) orig.favorite = item.favorite;
+    updateCurrentHUD();
+    updateWatchedBadge();
+    showToast(item.favorite ? '已收藏保护' : '已取消收藏');
+    try {
+      await fetch('/api/favorite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: item.id, favorite: item.favorite })
+      });
+    } catch (_) {}
+  }
+
+  function toggleFitMode() {
+    isCoverMode = !isCoverMode;
+    localStorage.setItem('sp_coverMode', isCoverMode ? '1' : '0');
+    document.querySelectorAll('.slide').forEach(s => s.classList.toggle('cover-mode', isCoverMode));
+    syncSettingsUI();
+  }
+
+  function toggleCleanMode() {
+    isCleanMode = !isCleanMode;
+    localStorage.setItem('sp_cleanMode', isCleanMode ? '1' : '0');
+    document.body.classList.toggle('clean-mode', isCleanMode);
+    syncSettingsUI();
+  }
+
+  function toggleLandscapeMode() {
+    isLandscapeMode = !isLandscapeMode;
+    localStorage.setItem('sp_landscapeMode', isLandscapeMode ? '1' : '0');
+    document.body.classList.toggle('landscape-mode', isLandscapeMode);
+    setTimeout(() => { feedEl.scrollTop = currentIndex * feedEl.clientHeight; }, 60);
+    syncSettingsUI();
+  }
+
+  function toggleSmoothMode() {
+    const item = feedVideos[currentIndex];
+    if (!item) return;
+    if (!hasFFmpeg) { showToast('服务端未检测到 FFmpeg'); return; }
+    if (smoothVideoIds.has(item.id)) smoothVideoIds.delete(item.id);
+    else smoothVideoIds.add(item.id);
+    bindVideoToSlide(currentIndex % 3, currentIndex);
+    const v = getActiveVideo();
+    if (v) v.play().catch(() => {});
+    updateCurrentHUD();
+    showToast(smoothVideoIds.has(item.id) ? '已切换 1080p 流畅转码' : '已切换原画直出');
+  }
+
+  function reshuffleNow() {
+    sessionPlayedIds.clear();
+    playOrder = 'random';
+    localStorage.setItem('sp_playOrder', 'random');
+    rebuildFeed(true);
+    syncSettingsUI();
+    showToast('已重新随机洗牌');
+  }
+
+  function cyclePlayOrder() {
+    const orders = ['random', 'newest', 'oldest'];
+    playOrder = orders[(orders.indexOf(playOrder) + 1) % orders.length];
+    localStorage.setItem('sp_playOrder', playOrder);
+    rebuildFeed(true);
+    syncSettingsUI();
+  }
+
+  function toggleNoRepeat() {
+    forbidRepeat = !forbidRepeat;
+    localStorage.setItem('sp_forbidRepeat', forbidRepeat ? '1' : '0');
+    syncSettingsUI();
+    rebuildFeed(false);
+  }
+
+  function toggleHandMode() {
+    handMode = handMode === 'right' ? 'left' : 'right';
+    localStorage.setItem('sp_handMode', handMode);
+    document.body.classList.toggle('left-hand', handMode === 'left');
+    syncSettingsUI();
+  }
+
+  function cycleLongPressSpeed() {
+    const speeds = [1.5, 2.0, 2.5, 3.0];
+    const idx = speeds.findIndex(s => Math.abs(s - longPressSpeed) < 0.1);
+    longPressSpeed = speeds[(idx + 1) % speeds.length];
+    localStorage.setItem('sp_longPressSpeed', String(longPressSpeed));
+    syncSettingsUI();
+  }
+
+  function syncSettingsUI() {
+    document.body.classList.toggle('left-hand', handMode === 'left');
+    document.body.classList.toggle('clean-mode', isCleanMode);
+    document.body.classList.toggle('landscape-mode', isLandscapeMode);
+
+    document.getElementById('tileClean').classList.toggle('active', isCleanMode);
+    document.getElementById('tileFit').classList.toggle('active', isCoverMode);
+    document.getElementById('tileFitLabel').textContent = isCoverMode ? '铺满裁剪' : '自适应';
+    document.getElementById('landscapeLabel').textContent = isLandscapeMode ? '竖屏' : '横屏';
+
+    const orderNames = { random: '完全随机', newest: '最新优先', oldest: '最早优先' };
+    document.getElementById('drawerOrderBtn').textContent = orderNames[playOrder] || '完全随机';
+    const nrBtn = document.getElementById('drawerNoRepeatBtn');
+    nrBtn.textContent = forbidRepeat ? '已开启' : '已关闭';
+    nrBtn.classList.toggle('accent', forbidRepeat);
+    document.getElementById('drawerHandBtn').textContent = handMode === 'left' ? '左手模式' : '右手模式';
+    document.getElementById('drawerSpeedBtn').textContent = longPressSpeed.toFixed(1) + 'x';
+  }
+
+  function updateWatchedBadge() {
+    const cleanable = allVideos.filter(v => v.watched && !v.favorite);
+    const badge = document.getElementById('watchedBadge');
+    badge.textContent = cleanable.length > 99 ? '99+' : String(cleanable.length);
+    badge.classList.toggle('visible', cleanable.length > 0);
+  }
+
+  async function deleteCurrentVideo() {
+    const item = feedVideos[currentIndex];
+    if (!item) return;
+    const tag = item.sourceType === 'rclone' ? '【网盘源文件】' : '【本地文件】';
+    if (!confirm(`确定永久删除${tag}：\n${item.name}？`)) return;
+
+    const v = getActiveVideo();
+    if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
+
+    try {
+      const res = await fetch('/api/delete-one', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: item.id })
+      });
+      const data = await res.json();
+      if (!data.ok) { showToast('删除失败: ' + (data.error || '未知错误')); return; }
+      allVideos = allVideos.filter(x => x.id !== item.id);
+      feedVideos.splice(currentIndex, 1);
+      if (currentIndex >= feedVideos.length) currentIndex = Math.max(0, feedVideos.length - 1);
+      updateWatchedBadge();
+      renderSlides();
+      closeSheet();
+      showToast('已永久删除');
+    } catch (_) {
+      showToast('请求失败');
+    }
+  }
+
+  async function deleteAllWatched() {
+    const cleanable = allVideos.filter(v => v.watched && !v.favorite);
+    if (cleanable.length === 0) return;
+    const cloudCnt = cleanable.filter(v => v.sourceType === 'rclone').length;
+    const msg = `将永久删除 ${cleanable.length} 个已看视频（其中网盘 ${cloudCnt} 个，收藏视频已自动保护）。确认继续？`;
+    if (!confirm(msg)) return;
+
+    videoPool.forEach(v => { v.pause(); v.removeAttribute('src'); v.load(); });
+    try {
+      const res = await fetch('/api/delete-watched', { method: 'POST' });
+      const data = await res.json();
+      showToast(`已清理 ${data.deletedCount || 0} 个视频，释放 ${formatBytes(data.freedBytes || 0)}`);
+      await fetchVideos();
+      renderCleanupPane();
+    } catch (_) {
+      showToast('清理失败');
+    }
+  }
+
+  // =========================================================================
+  // Control Sheet, Local Dirs & Rclone Cloud Manager
+  // =========================================================================
+  function openSheet(tab) {
+    document.getElementById('sheetBackdrop').classList.add('open');
+    switchSheetTab(tab || 'controls');
+    syncSettingsUI();
+  }
+  function closeSheet() {
+    document.getElementById('sheetBackdrop').classList.remove('open');
+  }
+  function switchSheetTab(tab) {
+    document.querySelectorAll('.sheet-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + tab));
+    if (tab === 'sources') renderSourcesPane();
+    if (tab === 'cleanup') renderCleanupPane();
+  }
+
+  function renderCleanupPane() {
+    const cleanable = allVideos.filter(v => v.watched && !v.favorite);
+    const totalBytes = cleanable.reduce((s, v) => s + (v.size || 0), 0);
+    document.getElementById('drawerStatsText').textContent = `${cleanable.length} 个视频 (${formatBytes(totalBytes)})`;
+    document.getElementById('deleteAllBtn').disabled = cleanable.length === 0;
+
+    const listEl = document.getElementById('watchedList');
+    if (cleanable.length === 0) {
+      listEl.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.48);text-align:center;padding:14px;">暂无待清理的已看视频</div>';
+      return;
+    }
+    listEl.innerHTML = cleanable.map(v => `
+      <div class="list-item">
+        <div class="list-item-main">
+          <div class="list-item-title">${v.sourceType === 'rclone' ? '☁️ ' : '📁 '}${escapeHtml(v.name)}</div>
+          <div class="list-item-sub">${escapeHtml(v.folder)} · ${formatBytes(v.size)}</div>
+        </div>
+        <button class="pill-btn" onclick="unmarkWatchedFromSheet('${v.id}')">保留</button>
+      </div>
+    `).join('');
+  }
+
+  async function unmarkWatchedFromSheet(id) {
+    await markWatched(id, false);
+    renderCleanupPane();
+    showToast('已恢复为未看');
+  }
+
+  function renderSourcesPane() {
+    // Local Dirs
+    const dirEl = document.getElementById('dirList');
+    dirEl.innerHTML = rootDirs.length === 0
+      ? '<div style="font-size:12px;color:rgba(255,255,255,0.45);padding:6px;">尚未添加本地目录</div>'
+      : rootDirs.map(d => `
+        <div class="list-item">
+          <div class="list-item-main">
+            <div class="list-item-title">${escapeHtml(d)}</div>
+          </div>
+          <button class="pill-btn danger-soft" onclick="removeServerDir('${escapeAttr(d)}')">移除</button>
+        </div>
+      `).join('');
+
+    // Rclone Configs
+    const cfgEl = document.getElementById('rcConfigList');
+    cfgEl.innerHTML = rcloneConfigs.length === 0
+      ? '<div style="font-size:12px;color:rgba(255,255,255,0.45);padding:6px;">尚未添加 rclone.conf 配置，可点右上角「自动探测」</div>'
+      : rcloneConfigs.map(c => `
+        <div class="list-item">
+          <div class="list-item-main">
+            <div class="list-item-title">
+              ${escapeHtml(c.name)}
+              <span class="proxy-tag ${c.proxy ? '' : 'direct'}">${c.proxy ? '代理: ' + escapeHtml(c.proxy) : '直连'}</span>
+            </div>
+            <div class="list-item-sub">${escapeHtml(c.configPath)}</div>
+          </div>
+          <button class="pill-btn accent" onclick="openCloudBrowser('${c.id}')">选目录</button>
+          <button class="pill-btn" onclick="editRcloneConfig('${c.id}')">改代理</button>
+          <button class="pill-btn danger-soft" onclick="deleteRcloneConfig('${c.id}')">删</button>
+        </div>
+      `).join('');
+
+    // Selected Cloud Sources
+    const srcEl = document.getElementById('rcSourceList');
+    const cfgNameById = {};
+    rcloneConfigs.forEach(c => { cfgNameById[c.id] = c; });
+    srcEl.innerHTML = rcloneSources.length === 0
+      ? '<div style="font-size:12px;color:rgba(255,255,255,0.45);padding:6px;">在上方配置点「选目录」即可勾选网盘文件夹</div>'
+      : rcloneSources.map(s => {
+        const cfg = cfgNameById[s.configId];
+        return `
+        <div class="list-item">
+          <div class="list-item-main">
+            <div class="list-item-title">☁️ ${escapeHtml(s.label)}</div>
+            <div class="list-item-sub">${escapeHtml(s.remote)}:${escapeHtml(s.remotePath || '/')} ${cfg && cfg.proxy ? '· ' + escapeHtml(cfg.proxy) : '· 直连'}</div>
+          </div>
+          <button class="pill-btn danger-soft" onclick="removeCloudSource('${s.id}')">移除</button>
+        </div>`;
+      }).join('');
+  }
+
+  async function detectLocalRclone() {
+    try {
+      const res = await fetch('/api/rclone/detect');
+      const data = await res.json();
+      const bar = document.getElementById('detectedConfBar');
+      if (data.detectedConfs && data.detectedConfs.length > 0) {
+        bar.style.display = 'flex';
+        bar.innerHTML = '<span style="font-size:11px;color:rgba(255,255,255,0.65);width:100%;">探测到本机配置 (点击填入):</span>' +
+          data.detectedConfs.map(p => `<button class="pill-btn" onclick="fillDetectedConf('${escapeAttr(p)}')">${escapeHtml(p.split('\\').pop())}</button>`).join('');
+      } else {
+        showToast(data.hasRclone ? '已找到 rclone.exe，请手动填入 .conf 路径' : '未探测到 rclone.exe，请指定路径');
+      }
+    } catch (_) {}
+  }
+
+  function fillDetectedConf(p) {
+    document.getElementById('rcConfPath').value = p;
+    if (!document.getElementById('rcName').value) {
+      document.getElementById('rcName').value = p.split('\\').pop().replace(/\.conf$/i, '');
+    }
+  }
+
+  function editRcloneConfig(id) {
+    const c = rcloneConfigs.find(x => x.id === id);
+    if (!c) return;
+    document.getElementById('rcEditId').value = c.id;
+    document.getElementById('rcName').value = c.name;
+    document.getElementById('rcProxy').value = c.proxy || '';
+    document.getElementById('rcConfPath').value = c.configPath;
+    document.getElementById('rcExePath').value = c.rcloneExe || '';
+    document.getElementById('rcSaveBtn').textContent = '保存修改';
+  }
+
+  async function saveRcloneConfig() {
+    const editId = document.getElementById('rcEditId').value.trim();
+    const payload = {
+      action: editId ? 'update' : 'add',
+      id: editId,
+      name: document.getElementById('rcName').value.trim(),
+      proxy: document.getElementById('rcProxy').value.trim(),
+      configPath: document.getElementById('rcConfPath').value.trim(),
+      rcloneExe: document.getElementById('rcExePath').value.trim(),
+      enabled: true
+    };
+    if (!payload.configPath) { showToast('请输入 rclone.conf 路径'); return; }
+
+    try {
+      const res = await fetch('/api/rclone/configs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!data.ok) { showToast(data.error || '保存失败'); return; }
+      rcloneConfigs = data.configs || [];
+      document.getElementById('rcEditId').value = '';
+      document.getElementById('rcName').value = '';
+      document.getElementById('rcProxy').value = '';
+      document.getElementById('rcConfPath').value = '';
+      document.getElementById('rcExePath').value = '';
+      document.getElementById('rcSaveBtn').textContent = '添加配置';
+      renderSourcesPane();
+      showToast(editId ? '配置与独立代理已更新' : '配置已添加，可点「选目录」浏览网盘');
+    } catch (_) {
+      showToast('请求失败');
+    }
+  }
+
+  async function deleteRcloneConfig(id) {
+    if (!confirm('移除该 Rclone 配置及关联的网盘目录？')) return;
+    const res = await fetch('/api/rclone/configs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', id })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      rcloneConfigs = data.configs || [];
+      rcloneSources = data.sources || [];
+      if (browseCfgId === id) closeCloudBrowser();
+      renderSourcesPane();
+      await fetchVideos(true);
+      showToast('已移除配置');
+    }
+  }
+
+  async function openCloudBrowser(cfgId) {
+    const cfg = rcloneConfigs.find(c => c.id === cfgId);
+    if (!cfg) return;
+    browseCfgId = cfgId;
+    browseCfgName = cfg.name;
+    browseRemote = '';
+    browsePath = '';
+    document.getElementById('rcBrowserBox').classList.add('open');
+    document.getElementById('rcBrowserTitle').textContent = `浏览网盘 · ${cfg.name} (${cfg.proxy ? '代理' : '直连'})`;
+    document.getElementById('rcRemoteChips').innerHTML = '<span style="font-size:11px;color:rgba(255,255,255,0.6);">读取网盘节点中...</span>';
+    document.getElementById('rcBrowseList').innerHTML = '';
+
+    const res = await fetch(`/api/rclone/remotes?configId=${encodeURIComponent(cfgId)}`);
+    const data = await res.json();
+    if (!data.ok || !data.remotes || data.remotes.length === 0) {
+      document.getElementById('rcRemoteChips').innerHTML = `<span style="font-size:11px;color:#ff8099;">${escapeHtml(data.error || '该配置中未找到网盘节点')}</span>`;
+      return;
+    }
+    document.getElementById('rcRemoteChips').innerHTML = data.remotes.map(r =>
+      `<button class="pill-btn" data-remote="${escapeAttr(r.name)}" onclick="selectCloudRemote('${escapeAttr(r.name)}')">${escapeHtml(r.name)}${r.type ? ' (' + escapeHtml(r.type) + ')' : ''}</button>`
+    ).join('');
+    selectCloudRemote(data.remotes[0].name);
+  }
+
+  function closeCloudBrowser() {
+    document.getElementById('rcBrowserBox').classList.remove('open');
+  }
+
+  async function selectCloudRemote(remote) {
+    browseRemote = remote;
+    browsePath = '';
+    document.querySelectorAll('#rcRemoteChips .pill-btn').forEach(b => {
+      b.classList.toggle('accent', b.dataset.remote === remote);
+    });
+    await loadCloudDir('');
+  }
+
+  async function loadCloudDir(subPath) {
+    browsePath = subPath;
+    document.getElementById('rcCurrentPath').textContent = `${browseRemote}:/${browsePath}`;
+    const listEl = document.getElementById('rcBrowseList');
+    listEl.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.55);padding:10px;text-align:center;">正在读取网盘目录...</div>';
+
+    try {
+      const url = `/api/rclone/browse?configId=${encodeURIComponent(browseCfgId)}&remote=${encodeURIComponent(browseRemote)}&path=${encodeURIComponent(subPath)}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!data.ok) {
+        listEl.innerHTML = `<div style="font-size:12px;color:#ff8099;padding:10px;">读取失败: ${escapeHtml(data.error || '未知错误')}</div>`;
+        return;
+      }
+      const entries = data.entries || [];
+      if (entries.length === 0) {
+        listEl.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.5);padding:10px;text-align:center;">无下级子文件夹，可直接点击上方「添加此目录」</div>';
+        return;
+      }
+      listEl.innerHTML = entries.map(e => `
+        <div class="list-item" style="cursor:pointer;" onclick="loadCloudDir('${escapeAttr(e.path)}')">
+          <div class="list-item-main">
+            <div class="list-item-title">📂 ${escapeHtml(e.name)}</div>
+          </div>
+          <button class="pill-btn accent" onclick="event.stopPropagation(); addCloudSource('${escapeAttr(e.path)}', '${escapeAttr(e.name)}')">选用</button>
+        </div>
+      `).join('');
+    } catch (_) {
+      listEl.innerHTML = '<div style="font-size:12px;color:#ff8099;padding:10px;">网络请求失败</div>';
+    }
+  }
+
+  function browseCloudUp() {
+    if (!browsePath) return;
+    const parts = browsePath.split('/');
+    parts.pop();
+    loadCloudDir(parts.join('/'));
+  }
+
+  function addCurrentCloudSource() {
+    if (!browseRemote) return;
+    const label = browsePath ? `${browseCfgName} · ${browsePath.split('/').pop()}` : `${browseCfgName} · ${browseRemote}`;
+    addCloudSource(browsePath, label);
+  }
+
+  async function addCloudSource(remotePath, shortLabel) {
+    const label = shortLabel.includes('·') ? shortLabel : `${browseCfgName} · ${shortLabel}`;
+    const res = await fetch('/api/rclone/sources', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'add',
+        configId: browseCfgId,
+        remote: browseRemote,
+        remotePath: remotePath,
+        label: label
+      })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      rcloneSources = data.sources || [];
+      renderSourcesPane();
+      showToast('已添加网盘目录，正在后台扫描视频...');
+      setTimeout(() => fetchVideos(true), 2500);
+    } else {
+      showToast(data.error || '添加失败');
+    }
+  }
+
+  async function removeCloudSource(id) {
+    const res = await fetch('/api/rclone/sources', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', id })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      rcloneSources = data.sources || [];
+      renderSourcesPane();
+      setTimeout(() => fetchVideos(true), 800);
+      showToast('已移除网盘目录');
+    }
+  }
+
+  async function rescanCloudNow() {
+    showToast('正在扫描网盘视频，请稍候...');
+    try {
+      const res = await fetch('/api/rclone/rescan', { method: 'POST' });
+      const data = await res.json();
+      if (data.ok === false && data.error) { showToast('网盘扫描出错: ' + data.error); return; }
+      await fetchVideos(true);
+      showToast(`扫描完成，当前共 ${allVideos.length} 个视频`);
+    } catch (_) {
+      showToast('网盘扫描超时或失败');
+    }
+  }
+
+  async function addServerDir() {
+    const input = document.getElementById('dirInput');
+    const dir = input.value.trim();
+    if (!dir) return;
+    const res = await fetch('/api/dirs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'add', dir })
+    });
+    const data = await res.json();
+    if (!data.ok) { showToast(data.error || '目录无效'); return; }
+    input.value = '';
+    rootDirs = data.rootDirs || [];
+    renderSourcesPane();
+    await fetchVideos();
+    showToast('已添加本地目录');
+  }
+
+  async function removeServerDir(dir) {
+    const res = await fetch('/api/dirs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', dir })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      rootDirs = data.rootDirs || [];
+      renderSourcesPane();
+      await fetchVideos();
+      showToast('已移除目录');
+    }
+  }
+
+  async function rescanServer() {
+    showToast('正在扫描本地目录...');
+    await fetch('/api/rescan?cloud=0');
+    await fetchVideos(true);
+    showToast(`本地扫描完成，共 ${allVideos.length} 个视频`);
+  }
+
+  async function rescanAll() {
+    showToast('正在扫描本地与网盘...');
+    await fetch('/api/rescan');
+    await fetchVideos(true);
+    renderCleanupPane();
+    showToast(`全部扫描完成，共 ${allVideos.length} 个视频`);
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+  }
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+  }
+  function escapeAttr(s) {
+    return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  }
+
+  init();
+</script>
+</body>
+</html>

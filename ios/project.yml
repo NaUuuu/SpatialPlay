@@ -1,0 +1,51 @@
+name: SpatialPlay
+options:
+  bundleIdPrefix: com.tiktoklan
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    from: "1.0.0"
+
+targets:
+  SpatialPlay:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SpatialPlay
+    settings:
+      base:
+        PRODUCT_NAME: SpatialPlay
+        PRODUCT_BUNDLE_IDENTIFIER: com.tiktoklan.spatialplay
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        INFOPLIST_FILE: SpatialPlay/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
+
+schemes:
+  SpatialPlay:
+    build:
+      targets:
+        SpatialPlay: all
+    run:
+      config: Debug
+    archive:
+      config: Release

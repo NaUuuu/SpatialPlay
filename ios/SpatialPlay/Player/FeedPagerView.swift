@@ -1,0 +1,319 @@
+import SwiftUI
+import UIKit
+
+/// Native UIKit vertical paging feed with TikTok-grade inertia, warm adjacent preloading,
+/// and full-screen tactile gesture handling (tap, double-tap heart, horizontal scrub, long-press speed, pinch clean mode).
+struct FeedPagerView: UIViewControllerRepresentable {
+    @EnvironmentObject var store: AppStore
+    var onDoubleTapHeart: (CGPoint) -> Void
+    var onAnyTouchInLandscape: () -> Void
+
+    func makeUIViewController(context: Context) -> FeedPagerViewController {
+        let vc = FeedPagerViewController(store: store)
+        vc.onDoubleTapHeart = onDoubleTapHeart
+        vc.onAnyTouchInLandscape = onAnyTouchInLandscape
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: FeedPagerViewController, context: Context) {
+        uiViewController.onDoubleTapHeart = onDoubleTapHeart
+        uiViewController.onAnyTouchInLandscape = onAnyTouchInLandscape
+        uiViewController.syncFromStore()
+    }
+}
+
+final class VideoFeedCell: UICollectionViewCell {
+    static let reuseID = "VideoFeedCell"
+    let playerContainer = VideoSurfaceContainerView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        contentView.backgroundColor = .black
+        playerContainer.frame = contentView.bounds
+        playerContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        contentView.addSubview(playerContainer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        playerContainer.setActive(false)
+    }
+}
+
+@MainActor
+final class FeedPagerViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UIGestureRecognizerDelegate {
+    private let store: AppStore
+    private var collectionView: UICollectionView!
+    private var lastReloadToken: UUID = UUID()
+    private var lastReportedIndex: Int = 0
+    private var lastLayoutSize: CGSize = .zero
+
+    var onDoubleTapHeart: ((CGPoint) -> Void)?
+    var onAnyTouchInLandscape: (() -> Void)?
+
+    // Horizontal scrub state
+    private var scrubStartPos: Double = 0
+    private var scrubDuration: Double = 0
+    private var lastSeekTimestamp: TimeInterval = 0
+
+    init(store: AppStore) {
+        self.store = store
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        let layout = UICollectionViewFlowLayout()
+        layout.scrollDirection = .vertical
+        layout.minimumLineSpacing = 0
+        layout.minimumInteritemSpacing = 0
+
+        collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: layout)
+        collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        collectionView.backgroundColor = .black
+        collectionView.isPagingEnabled = true
+        collectionView.showsVerticalScrollIndicator = false
+        collectionView.showsHorizontalScrollIndicator = false
+        collectionView.contentInsetAdjustmentBehavior = .never
+        collectionView.decelerationRate = .fast
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.register(VideoFeedCell.self, forCellWithReuseIdentifier: VideoFeedCell.reuseID)
+        view.addSubview(collectionView)
+
+        store.onRequestSeek = { [weak self] seconds, exact in
+            self?.activeCell()?.playerContainer.seek(to: seconds, exact: exact)
+        }
+
+        setupGestures()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0, size != lastLayoutSize else { return }
+        lastLayoutSize = size
+        collectionView.collectionViewLayout.invalidateLayout()
+        let targetY = CGFloat(store.currentIndex) * size.height
+        collectionView.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
+    }
+
+    func syncFromStore() {
+        guard isViewLoaded else { return }
+
+        if store.feedReloadToken != lastReloadToken {
+            lastReloadToken = store.feedReloadToken
+            lastReportedIndex = store.currentIndex
+            collectionView.reloadData()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if !self.store.feedVideos.isEmpty {
+                    let idx = min(self.store.currentIndex, self.store.feedVideos.count - 1)
+                    let y = CGFloat(idx) * max(1, self.collectionView.bounds.height)
+                    self.collectionView.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                    self.activateVisibleCell(at: idx)
+                }
+            }
+            return
+        }
+
+        // Propagate mute / fill mode changes live to active cell
+        if let cell = activeCell() {
+            cell.playerContainer.setMuted(store.isMuted)
+            cell.playerContainer.setFillMode(store.fillMode)
+        }
+    }
+
+    private func activeCell() -> VideoFeedCell? {
+        let ip = IndexPath(item: store.currentIndex, section: 0)
+        return collectionView.cellForItem(at: ip) as? VideoFeedCell
+    }
+
+    // MARK: - Gestures
+
+    private func setupGestures() {
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        singleTap.require(toFail: doubleTap)
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.35
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleHorizontalPan(_:)))
+        pan.delegate = self
+
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+
+        view.addGestureRecognizer(singleTap)
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(pinch)
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            let v = pan.velocity(in: view)
+            // Only claim predominantly horizontal pans; let vertical swipes go to UICollectionView paging
+            return abs(v.x) > abs(v.y) * 1.35
+        }
+        return true
+    }
+
+    @objc private func handleSingleTap(_ gr: UITapGestureRecognizer) {
+        onAnyTouchInLandscape?()
+        guard let cell = activeCell() else { return }
+        let paused = cell.playerContainer.togglePlayPause()
+        store.isPaused = paused
+        Haptics.light()
+    }
+
+    @objc private func handleDoubleTap(_ gr: UITapGestureRecognizer) {
+        onAnyTouchInLandscape?()
+        let pt = gr.location(in: view)
+        onDoubleTapHeart?(pt)
+        store.toggleCurrentFavorite(forceFavorite: true)
+    }
+
+    @objc private func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+        guard let cell = activeCell() else { return }
+        switch gr.state {
+        case .began:
+            Haptics.medium()
+            store.isSpeedBoosting = true
+            cell.playerContainer.setPlaybackRate(store.longPressSpeed)
+        case .ended, .cancelled, .failed:
+            store.isSpeedBoosting = false
+            cell.playerContainer.setPlaybackRate(1.0)
+        default:
+            break
+        }
+    }
+
+    @objc private func handleHorizontalPan(_ gr: UIPanGestureRecognizer) {
+        guard let cell = activeCell(), store.duration > 0 else { return }
+        let width = max(200, view.bounds.width)
+        let translation = gr.translation(in: view).x
+
+        switch gr.state {
+        case .began:
+            scrubStartPos = store.currentTime
+            scrubDuration = store.duration
+            store.isScrubbing = true
+            store.scrubPreviewTime = scrubStartPos
+            store.scrubDeltaSec = 0
+            Haptics.light()
+        case .changed:
+            let span = min(scrubDuration, max(45, scrubDuration * 0.45))
+            let delta = Double(translation / width) * span
+            let target = max(0, min(scrubDuration, scrubStartPos + delta))
+            store.scrubPreviewTime = target
+            store.scrubDeltaSec = target - scrubStartPos
+            store.currentTime = target
+
+            let now = CACurrentMediaTime()
+            if now - lastSeekTimestamp > 0.08 {
+                lastSeekTimestamp = now
+                cell.playerContainer.seek(to: target, exact: false)
+            }
+        case .ended, .cancelled, .failed:
+            cell.playerContainer.seek(to: store.scrubPreviewTime, exact: true)
+            store.isScrubbing = false
+            Haptics.light()
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
+        guard gr.state == .ended else { return }
+        if gr.scale > 1.18 && !store.isCleanMode {
+            Haptics.light()
+            withAnimation { store.isCleanMode = true }
+            store.showToast("已进入纯享无干扰模式")
+        } else if gr.scale < 0.85 && store.isCleanMode {
+            Haptics.light()
+            withAnimation { store.isCleanMode = false }
+        }
+    }
+
+    // MARK: - UICollectionViewDataSource & Delegate
+
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+        store.feedVideos.count
+    }
+
+    func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        let cell = collectionView.dequeueReusableCell(withReuseIdentifier: VideoFeedCell.reuseID, for: indexPath) as! VideoFeedCell
+        guard store.feedVideos.indices.contains(indexPath.item) else { return cell }
+
+        let item = store.feedVideos[indexPath.item]
+        let useSmooth = store.smoothVideoIDs.contains(item.id)
+        if let url = store.api.streamURL(for: item, forceSmoothHLS: useSmooth) {
+            let isCurrent = indexPath.item == store.currentIndex
+            cell.playerContainer.load(
+                url: url,
+                useHLSFallback: useSmooth,
+                active: isCurrent,
+                muted: store.isMuted,
+                fillMode: store.fillMode
+            )
+            cell.playerContainer.onTimeUpdate = { [weak self] pos, dur in
+                guard let self, !self.store.isScrubbing, self.store.currentIndex == indexPath.item else { return }
+                self.store.currentTime = pos
+                if dur > 0 { self.store.duration = dur }
+            }
+            cell.playerContainer.onPauseChanged = { [weak self] paused in
+                guard let self, self.store.currentIndex == indexPath.item else { return }
+                self.store.isPaused = paused
+            }
+        }
+        return cell
+    }
+
+    func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
+        collectionView.bounds.size
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        handleScrollSettled()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { handleScrollSettled() }
+    }
+
+    private func handleScrollSettled() {
+        let h = max(1, collectionView.bounds.height)
+        let idx = max(0, min(store.feedVideos.count - 1, Int(round(collectionView.contentOffset.y / h))))
+        if idx != lastReportedIndex {
+            let prev = lastReportedIndex
+            lastReportedIndex = idx
+            store.handleSwipedFrom(oldIndex: prev, to: idx)
+        }
+        activateVisibleCell(at: idx)
+    }
+
+    private func activateVisibleCell(at activeIdx: Int) {
+        for case let cell as VideoFeedCell in collectionView.visibleCells {
+            guard let ip = collectionView.indexPath(for: cell) else { continue }
+            cell.playerContainer.setActive(ip.item == activeIdx)
+            cell.playerContainer.setMuted(store.isMuted)
+            cell.playerContainer.setFillMode(store.fillMode)
+        }
+    }
+}
