@@ -259,7 +259,7 @@ private final class MPVCore: @unchecked Sendable {
             var spd = self.currentRate
             mpv_set_property(newHandle, "speed", MPV_FORMAT_DOUBLE, &spd)
 
-            let shouldPause: Int32 = (!self.active || pausedFlag != 0) ? 1 : 0
+            var shouldPause: Int32 = (!self.active || pausedFlag != 0) ? 1 : 0
             mpv_set_property(newHandle, "pause", MPV_FORMAT_FLAG, &shouldPause)
             self.isPausedState = (shouldPause != 0)
 

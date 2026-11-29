@@ -2,57 +2,38 @@
 setlocal EnableDelayedExpansion
 
 echo ============================================================
-echo   Building TikTokLAN Video Server for Windows (amd64)
+echo   Building SpatialPlay Server (Win11 Native Acrylic WPF)
 echo ============================================================
 
-:: Stop running instance in tray if any
 taskkill /F /IM TikTokLAN.exe >nul 2>nul
 
-:: Configure local mixed proxy on port 7890 (HTTP + SOCKS5)
-set HTTP_PROXY=http://127.0.0.1:7890
-set HTTPS_PROXY=http://127.0.0.1:7890
-set ALL_PROXY=socks5://127.0.0.1:7890
-set GOPROXY=https://proxy.golang.org,direct
-
-where go >nul 2>nul
+where dotnet >nul 2>nul
 if %ERRORLEVEL% neq 0 (
-    echo [ERROR] Go compiler not found in PATH.
-    pause
+    echo [ERROR] .NET SDK not found in PATH.
     exit /b 1
 )
 
-if not exist go.mod (
-    echo [INFO] Initializing go.mod...
-    go mod init tiktoklan
-)
+for /f "tokens=1 delims=." %%v in ('dotnet --version') do set DOTNET_MAJOR=%%v
+echo [INFO] Detected .NET SDK major version: !DOTNET_MAJOR!
 
-if exist icon.ico (
-    echo [INFO] Found icon.ico. Embedding custom icon into EXE...
-    for /f "delims=" %%i in ('go env GOPATH') do set GOPATH_DIR=%%i
-    if not exist "!GOPATH_DIR!\bin\rsrc.exe" (
-        echo [INFO] Downloading rsrc tool via proxy 127.0.0.1:7890...
-        go install github.com/akavel/rsrc@latest
-    )
-    if exist "!GOPATH_DIR!\bin\rsrc.exe" (
-        "!GOPATH_DIR!\bin\rsrc.exe" -ico icon.ico -arch amd64 -o rsrc.syso
-        echo [INFO] Custom icon resource rsrc.syso generated.
-    )
-)
+if exist server\obj rmdir /s /q server\obj
+if exist server\bin rmdir /s /q server\bin
 
-echo [INFO] Compiling TikTokLAN.exe (GUI + System Tray mode)...
-set GOOS=windows
-set GOARCH=amd64
-go build -trimpath -ldflags="-s -w -H=windowsgui" -o TikTokLAN.exe .
+powershell -NoProfile -Command "$p='server\SpatialPlayServer.csproj'; $c=Get-Content $p -Raw; $c=$c -replace '<TargetFramework>net[0-9]+\.0-windows</TargetFramework>', '<TargetFramework>net!DOTNET_MAJOR!.0-windows</TargetFramework>'; Set-Content $p $c -NoNewline"
 
+echo [INFO] Publishing single-file TikTokLAN.exe (net!DOTNET_MAJOR!.0-windows)...
+dotnet publish server\SpatialPlayServer.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o server\out
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Build failed!
-    pause
     exit /b 1
 )
 
-if exist rsrc.syso del /q rsrc.syso
+copy /Y server\out\TikTokLAN.exe TikTokLAN.exe >nul
+rmdir /s /q server\out
+
+:: Notify Windows Explorer/Taskbar to refresh cached icon
+powershell -NoProfile -Command "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class IconRef { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, int f, IntPtr i1, IntPtr i2); }'; [IconRef]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)"
 
 echo ============================================================
-echo   [SUCCESS] Built TikTokLAN.exe successfully! (Port: 25251)
+echo   [SUCCESS] Built TikTokLAN.exe successfully!
 echo ============================================================
-pause

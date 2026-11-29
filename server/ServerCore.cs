@@ -1,0 +1,1238 @@
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
+
+namespace SpatialPlayServer;
+
+public sealed class ServerCore
+{
+    public const int ServerPort = 25251;
+    public const string AppVersion = "2.2.0";
+    private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string RunAppName = "TikTokLANServer";
+
+    public static readonly HashSet<string> SupportedExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".wmv",
+        ".flv", ".webm", ".ts", ".rmvb", ".mpg", ".mpeg", ".3gp"
+    };
+
+    public static readonly HashSet<string> NativeIosExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mov", ".m4v"
+    };
+
+    private sealed record VideoMeta(double Duration, string Codec, string PixFmt);
+
+    private readonly object _stateLock = new();
+    private readonly object _scanLock = new();
+    private readonly object _metaLock = new();
+    private readonly object _segLock = new();
+    private readonly Dictionary<string, VideoMeta> _metaCache = new();
+    private readonly Dictionary<string, byte[]> _segCache = new();
+    private readonly Queue<string> _segOrder = new();
+    private long _segCacheSize;
+    private const long MaxSegCacheBytes = 64L * 1024 * 1024;
+
+    private string? _hwEncoder;
+    private readonly object _hwLock = new();
+
+    public string ExePath { get; }
+    public string ExeDir { get; }
+    public string StateFile { get; }
+    public bool HasFfmpeg { get; private set; }
+    public bool HasRclone { get; private set; }
+
+    private List<string> _rootDirs = new();
+    private Dictionary<string, bool> _watchedMap = new();
+    private Dictionary<string, bool> _favoriteMap = new();
+    private List<RcloneConfig> _rcloneConfigs = new();
+    private List<RcloneSource> _rcloneSources = new();
+    private bool _rcloneAutoUpdate = true;
+    private string _rcloneUpdateProxy = "http://127.0.0.1:7890";
+    private long _lastRcloneCheck;
+    private bool _darkTheme;
+
+    private List<VideoItem> _localVideos = new();
+    private List<VideoItem> _videos = new();
+    private Dictionary<string, VideoItem> _videoById = new();
+
+    public RcloneManager Rclone { get; }
+    private WebApplication? _webApp;
+    private readonly CancellationTokenSource _cts = new();
+
+    public event Action? StateUpdated;
+
+    public ServerCore()
+    {
+        ExePath = Environment.ProcessPath ?? System.IO.Path.GetFullPath("TikTokLAN.exe");
+        ExeDir = System.IO.Path.GetDirectoryName(ExePath) ?? AppContext.BaseDirectory;
+        StateFile = System.IO.Path.Combine(ExeDir, "watched_state.json");
+
+        Rclone = new RcloneManager(this);
+        Rclone.StatusChanged += () => StateUpdated?.Invoke();
+
+        HasFfmpeg = CheckFfmpeg();
+        HasRclone = Rclone.CheckDefaultRclone().Found;
+
+        LoadState();
+        if (_rootDirs.Count == 0 && _rcloneSources.Count == 0)
+        {
+            _rootDirs.Add(ExeDir);
+            SaveState();
+        }
+        ScanLocalVideos();
+    }
+
+    public static string MakeId(string input)
+    {
+        var clean = input.Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
+        if (input.StartsWith("rclone://", StringComparison.OrdinalIgnoreCase))
+            clean = input.ToLowerInvariant();
+        var hash = SHA1.HashData(Encoding.UTF8.GetBytes(clean));
+        return Convert.ToHexString(hash[..10]).ToLowerInvariant();
+    }
+
+    public static string MakeShortId(string seed)
+    {
+        var hash = SHA1.HashData(Encoding.UTF8.GetBytes(seed));
+        return Convert.ToHexString(hash[..6]).ToLowerInvariant();
+    }
+
+    public static string DetectContentType(string ext) => ext.ToLowerInvariant() switch
+    {
+        ".mp4" or ".m4v" => "video/mp4",
+        ".mov" => "video/quicktime",
+        ".mkv" => "video/x-matroska",
+        ".webm" => "video/webm",
+        ".ts" => "video/mp2t",
+        ".flv" => "video/x-flv",
+        ".avi" => "video/x-msvideo",
+        _ => "application/octet-stream"
+    };
+
+    private bool CheckFfmpeg()
+    {
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        var dirs = new[] { ExeDir }.Concat(pathEnv.Split(System.IO.Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
+        bool hasFf = false, hasProbe = false;
+        foreach (var d in dirs)
+        {
+            try
+            {
+                if (!hasFf && File.Exists(System.IO.Path.Combine(d.Trim(), "ffmpeg.exe"))) hasFf = true;
+                if (!hasProbe && File.Exists(System.IO.Path.Combine(d.Trim(), "ffprobe.exe"))) hasProbe = true;
+                if (hasFf && hasProbe) return true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    public void StartBackgroundServices()
+    {
+        StartKestrelServer();
+        LanDiscovery.Start(ServerPort, AppVersion, _cts.Token);
+        Rclone.StartAutoUpdateLoop(_cts.Token);
+
+        _ = Task.Run(async () =>
+        {
+            if (_rcloneSources.Count > 0)
+                await Rclone.ScanSourcesAsync();
+        }, _cts.Token);
+
+        // Local 3-second scanner
+        _ = Task.Run(async () =>
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                try { await Task.Delay(3000, _cts.Token); } catch { break; }
+                ScanLocalVideos();
+            }
+        }, _cts.Token);
+
+        // Cloud 15-minute gentle refresh
+        _ = Task.Run(async () =>
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                try { await Task.Delay(TimeSpan.FromMinutes(15), _cts.Token); } catch { break; }
+                bool hasCloud;
+                lock (_stateLock) { hasCloud = _rcloneSources.Count > 0; }
+                if (hasCloud) await Rclone.ScanSourcesAsync();
+            }
+        }, _cts.Token);
+    }
+
+    public void Shutdown()
+    {
+        _cts.Cancel();
+        Rclone.StopAllServers();
+        try { _webApp?.StopAsync(CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+    }
+
+    // =========================================================================
+    // State Accessors & Persistence (100% compatible with watched_state.json)
+    // =========================================================================
+
+    public bool IsDarkTheme
+    {
+        get { lock (_stateLock) return _darkTheme; }
+        set
+        {
+            lock (_stateLock)
+            {
+                _darkTheme = value;
+                SaveStateLocked();
+            }
+        }
+    }
+
+    public (bool AutoUpdate, string UpdateProxy, long LastCheck) GetUpdaterSettings()
+    {
+        lock (_stateLock) return (_rcloneAutoUpdate, _rcloneUpdateProxy, _lastRcloneCheck);
+    }
+
+    public void UpdateRcloneUpdaterSettings(bool autoUpdate, string proxy)
+    {
+        lock (_stateLock)
+        {
+            _rcloneAutoUpdate = autoUpdate;
+            _rcloneUpdateProxy = (proxy ?? "").Trim();
+            SaveStateLocked();
+        }
+        StateUpdated?.Invoke();
+    }
+
+    public void SetLastRcloneCheck(long unixTs)
+    {
+        lock (_stateLock)
+        {
+            _lastRcloneCheck = unixTs;
+            SaveStateLocked();
+        }
+    }
+
+    public void MarkRcloneAvailable()
+    {
+        lock (_stateLock)
+        {
+            HasRclone = true;
+            _lastRcloneCheck = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            SaveStateLocked();
+        }
+        StateUpdated?.Invoke();
+    }
+
+    public (List<string> RootDirs, List<RcloneConfig> Configs, List<RcloneSource> Sources, int Total, int Local, int Cloud, int Watched) GetDashboardSnapshot()
+    {
+        lock (_stateLock)
+        {
+            int total = _videos.Count;
+            int local = _localVideos.Count;
+            int watched = _videos.Count(v => v.Watched);
+            return (
+                new List<string>(_rootDirs),
+                new List<RcloneConfig>(_rcloneConfigs),
+                new List<RcloneSource>(_rcloneSources),
+                total,
+                local,
+                total - local,
+                watched
+            );
+        }
+    }
+
+    public (List<RcloneConfig> Configs, List<RcloneSource> Sources) GetRcloneSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return (new List<RcloneConfig>(_rcloneConfigs), new List<RcloneSource>(_rcloneSources));
+        }
+    }
+
+    public RcloneConfig? GetRcloneConfigById(string id)
+    {
+        lock (_stateLock) return _rcloneConfigs.FirstOrDefault(c => c.Id == id);
+    }
+
+    public (bool Ok, string Error) AddLocalDir(string dir)
+    {
+        var clean = System.IO.Path.GetFullPath(dir.Trim()).TrimEnd('\\');
+        if (clean.EndsWith(':')) clean += "\\";
+        if (!Directory.Exists(clean)) return (false, "文件夹路径不存在或无法访问");
+        lock (_stateLock)
+        {
+            if (!_rootDirs.Any(d => d.Equals(clean, StringComparison.OrdinalIgnoreCase)))
+            {
+                _rootDirs.Add(clean);
+                SaveStateLocked();
+            }
+        }
+        ScanLocalVideos();
+        return (true, "");
+    }
+
+    public void RemoveLocalDir(string dir)
+    {
+        lock (_stateLock)
+        {
+            _rootDirs.RemoveAll(d => d.Equals(dir, StringComparison.OrdinalIgnoreCase));
+            SaveStateLocked();
+        }
+        ScanLocalVideos();
+    }
+
+    public (bool Ok, RcloneConfig? Saved, string Error) SaveRcloneConfig(string? editId, string name, string configPath, string rcloneExe, string proxy)
+    {
+        var cleanConf = (configPath ?? "").Trim();
+        if (string.IsNullOrEmpty(cleanConf) || !File.Exists(cleanConf))
+            return (false, null, "rclone.conf 配置文件路径不存在或无法读取");
+
+        if (Rclone.ResolveRcloneExe(rcloneExe) == null)
+            return (false, null, "未找到 rclone.exe，请先在「系统与更新」中点击自动下载");
+
+        var finalName = string.IsNullOrWhiteSpace(name)
+            ? System.IO.Path.GetFileNameWithoutExtension(cleanConf)
+            : name.Trim();
+
+        RcloneConfig saved;
+        lock (_stateLock)
+        {
+            var existing = string.IsNullOrWhiteSpace(editId) ? null : _rcloneConfigs.FirstOrDefault(c => c.Id == editId);
+            if (existing != null)
+            {
+                existing.Name = finalName;
+                existing.ConfigPath = cleanConf;
+                existing.RcloneExe = (rcloneExe ?? "").Trim();
+                existing.Proxy = (proxy ?? "").Trim();
+                existing.Enabled = true;
+                saved = existing;
+            }
+            else
+            {
+                saved = new RcloneConfig
+                {
+                    Id = MakeShortId($"{cleanConf}|{DateTime.UtcNow.Ticks}"),
+                    Name = finalName,
+                    ConfigPath = cleanConf,
+                    RcloneExe = (rcloneExe ?? "").Trim(),
+                    Proxy = (proxy ?? "").Trim(),
+                    Enabled = true
+                };
+                _rcloneConfigs.Add(saved);
+            }
+            SaveStateLocked();
+        }
+
+        Rclone.StopServersForConfig(saved.Id);
+        _ = Rclone.ScanSourcesAsync();
+        StateUpdated?.Invoke();
+        return (true, saved, "");
+    }
+
+    public void DeleteRcloneConfig(string id)
+    {
+        lock (_stateLock)
+        {
+            _rcloneConfigs.RemoveAll(c => c.Id == id);
+            _rcloneSources.RemoveAll(s => s.ConfigId == id);
+            SaveStateLocked();
+        }
+        Rclone.StopServersForConfig(id);
+        _ = Rclone.ScanSourcesAsync();
+        StateUpdated?.Invoke();
+    }
+
+    public (bool Ok, string Error) AddRcloneSource(string configId, string remote, string remotePath, string label)
+    {
+        var cfg = GetRcloneConfigById(configId);
+        if (cfg == null) return (false, "rclone 配置不存在");
+        var r = remote.Trim().TrimEnd(':');
+        var p = (remotePath ?? "").Trim().Replace('\\', '/').Trim('/');
+        if (string.IsNullOrEmpty(r)) return (false, "未指定 remote 节点");
+
+        var finalLabel = string.IsNullOrWhiteSpace(label)
+            ? (string.IsNullOrEmpty(p) ? $"{cfg.Name} · {r}" : $"{cfg.Name} · {p.Split('/').Last()}")
+            : label.Trim();
+
+        lock (_stateLock)
+        {
+            bool dup = _rcloneSources.Any(s =>
+                s.ConfigId == configId &&
+                s.Remote.Equals(r, StringComparison.OrdinalIgnoreCase) &&
+                s.RemotePath.Equals(p, StringComparison.OrdinalIgnoreCase));
+            if (!dup)
+            {
+                _rcloneSources.Add(new RcloneSource
+                {
+                    Id = MakeShortId($"{configId}|{r}|{p}|{DateTime.UtcNow.Ticks}"),
+                    ConfigId = configId,
+                    Remote = r,
+                    RemotePath = p,
+                    Label = finalLabel,
+                    Enabled = true
+                });
+                SaveStateLocked();
+            }
+        }
+        _ = Rclone.ScanSourcesAsync();
+        StateUpdated?.Invoke();
+        return (true, "");
+    }
+
+    public void RemoveRcloneSource(string id)
+    {
+        lock (_stateLock)
+        {
+            _rcloneSources.RemoveAll(s => s.Id == id);
+            SaveStateLocked();
+        }
+        _ = Rclone.ScanSourcesAsync();
+        StateUpdated?.Invoke();
+    }
+
+    private void LoadState()
+    {
+        lock (_stateLock)
+        {
+            if (!File.Exists(StateFile)) return;
+            try
+            {
+                var json = File.ReadAllText(StateFile, Encoding.UTF8);
+                var saved = JsonSerializer.Deserialize<PersistedState>(json);
+                if (saved == null) return;
+
+                if (saved.Watched != null) _watchedMap = saved.Watched;
+                if (saved.Favorites != null) _favoriteMap = saved.Favorites;
+                if (saved.RcloneConfigs != null) _rcloneConfigs = saved.RcloneConfigs;
+                if (saved.RcloneSources != null) _rcloneSources = saved.RcloneSources;
+                if (saved.RcloneAutoUpdate.HasValue) _rcloneAutoUpdate = saved.RcloneAutoUpdate.Value;
+                if (saved.RcloneUpdateProxy != null) _rcloneUpdateProxy = saved.RcloneUpdateProxy;
+                _lastRcloneCheck = saved.LastRcloneCheck;
+                if (saved.DarkTheme.HasValue) _darkTheme = saved.DarkTheme.Value;
+
+                var dirs = new List<string>();
+                if (saved.RootDirs != null)
+                {
+                    foreach (var d in saved.RootDirs)
+                    {
+                        var clean = (d ?? "").Trim();
+                        if (!string.IsNullOrEmpty(clean) && Directory.Exists(clean) &&
+                            !dirs.Any(x => x.Equals(clean, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            dirs.Add(clean);
+                        }
+                    }
+                }
+                if (dirs.Count == 0 && !string.IsNullOrWhiteSpace(saved.RootDir) && Directory.Exists(saved.RootDir))
+                {
+                    dirs.Add(saved.RootDir.Trim());
+                }
+                if (dirs.Count > 0) _rootDirs = dirs;
+            }
+            catch { }
+        }
+    }
+
+    private void SaveStateLocked()
+    {
+        try
+        {
+            var payload = new PersistedState
+            {
+                RootDirs = _rootDirs,
+                Watched = _watchedMap,
+                Favorites = _favoriteMap,
+                RcloneConfigs = _rcloneConfigs,
+                RcloneSources = _rcloneSources,
+                RcloneAutoUpdate = _rcloneAutoUpdate,
+                RcloneUpdateProxy = _rcloneUpdateProxy,
+                LastRcloneCheck = _lastRcloneCheck,
+                DarkTheme = _darkTheme
+            };
+            var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(StateFile, json, Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    private void SaveState()
+    {
+        lock (_stateLock) SaveStateLocked();
+    }
+
+    // =========================================================================
+    // Registry AutoStart
+    // =========================================================================
+
+    public bool IsAutoStartEnabled()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunRegPath, false);
+            var val = key?.GetValue(RunAppName) as string;
+            return !string.IsNullOrWhiteSpace(val);
+        }
+        catch { return false; }
+    }
+
+    public void SetAutoStart(bool enable)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunRegPath, true);
+            if (key == null) return;
+            if (enable) key.SetValue(RunAppName, $"\"{ExePath}\"");
+            else key.DeleteValue(RunAppName, false);
+        }
+        catch { }
+    }
+
+    // =========================================================================
+    // Local Video Scanner & Unified Merge
+    // =========================================================================
+
+    public void ScanLocalVideos()
+    {
+        lock (_scanLock)
+        {
+            List<string> dirs;
+            lock (_stateLock) dirs = new List<string>(_rootDirs);
+
+            var list = new List<VideoItem>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var rootDir in dirs)
+            {
+                if (!Directory.Exists(rootDir)) continue;
+                var folderBase = new DirectoryInfo(rootDir).Name;
+                WalkDirectorySafe(rootDir, rootDir, folderBase, seen, list);
+            }
+
+            lock (_stateLock) _localVideos = list;
+            RebuildMergedVideos();
+        }
+    }
+
+    private void WalkDirectorySafe(string rootDir, string curDir, string folderBase, HashSet<string> seen, List<VideoItem> list)
+    {
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(curDir))
+            {
+                var ext = System.IO.Path.GetExtension(file).ToLowerInvariant();
+                if (!SupportedExts.Contains(ext)) continue;
+                if (!seen.Add(file)) continue;
+
+                FileInfo fi;
+                try { fi = new FileInfo(file); } catch { continue; }
+                if (!fi.Exists || fi.Length == 0) continue;
+
+                var rel = System.IO.Path.GetRelativePath(rootDir, file).Replace('\\', '/');
+                var id = MakeId(file);
+                double oldDur = 0;
+                lock (_stateLock)
+                {
+                    if (_videoById.TryGetValue(id, out var existing)) oldDur = existing.Duration;
+                }
+
+                list.Add(new VideoItem
+                {
+                    Id = id,
+                    Name = fi.Name,
+                    RelPath = rel,
+                    Folder = folderBase,
+                    FullPath = file,
+                    SourceType = "local",
+                    SourceLabel = "本地",
+                    Ext = ext,
+                    Size = fi.Length,
+                    ModTime = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds(),
+                    NeedsHls = !NativeIosExts.Contains(ext),
+                    Duration = oldDur
+                });
+            }
+
+            foreach (var sub in Directory.EnumerateDirectories(curDir))
+            {
+                var name = System.IO.Path.GetFileName(sub);
+                if (name.StartsWith('.') || name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                WalkDirectorySafe(rootDir, sub, folderBase, seen, list);
+            }
+        }
+        catch { }
+    }
+
+    public void RebuildMergedVideos()
+    {
+        var (_, _, _, cloud) = Rclone.GetCloudSnapshot();
+        lock (_stateLock)
+        {
+            var merged = new List<VideoItem>(_localVideos.Count + cloud.Count);
+            var byId = new Dictionary<string, VideoItem>(_localVideos.Count + cloud.Count);
+
+            foreach (var v in _localVideos)
+            {
+                v.Watched = _watchedMap.TryGetValue(v.Id, out var w) && w;
+                v.Favorite = _favoriteMap.TryGetValue(v.Id, out var f) && f;
+                merged.Add(v);
+                byId[v.Id] = v;
+            }
+            foreach (var v in cloud)
+            {
+                if (byId.ContainsKey(v.Id)) continue;
+                v.Watched = _watchedMap.TryGetValue(v.Id, out var w) && w;
+                v.Favorite = _favoriteMap.TryGetValue(v.Id, out var f) && f;
+                if (_videoById.TryGetValue(v.Id, out var oldV) && v.Duration <= 0) v.Duration = oldV.Duration;
+                merged.Add(v);
+                byId[v.Id] = v;
+            }
+
+            merged.Sort((a, b) => b.ModTime.CompareTo(a.ModTime));
+            _videos = merged;
+            _videoById = byId;
+        }
+        StateUpdated?.Invoke();
+    }
+
+    // =========================================================================
+    // Kestrel HTTP Server (Port 25251, Zero Admin Required, HTTP 206 + HLS)
+    // =========================================================================
+
+    private static byte[]? ReadEmbeddedResource(string suffix)
+    {
+        var asm = Assembly.GetExecutingAssembly();
+        var name = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+        if (name == null) return null;
+        using var s = asm.GetManifestResourceStream(name);
+        if (s == null) return null;
+        using var ms = new MemoryStream();
+        s.CopyTo(ms);
+        return ms.ToArray();
+    }
+
+    private void StartKestrelServer()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls($"http://0.0.0.0:{ServerPort}");
+
+        var app = builder.Build();
+
+        // CORS middleware
+        app.Use(async (ctx, next) =>
+        {
+            ctx.Response.Headers["Access-Control-Allow-Origin"] = "*";
+            ctx.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+            ctx.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Range";
+            if (HttpMethods.IsOptions(ctx.Request.Method))
+            {
+                ctx.Response.StatusCode = 200;
+                return;
+            }
+            await next();
+        });
+
+        app.MapGet("/", async ctx =>
+        {
+            var data = ReadEmbeddedResource("index.html");
+            if (data == null) { ctx.Response.StatusCode = 500; return; }
+            ctx.Response.ContentType = "text/html; charset=utf-8";
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            await ctx.Response.Body.WriteAsync(data);
+        });
+
+        app.MapGet("/manifest.json", async ctx =>
+        {
+            ctx.Response.ContentType = "application/manifest+json; charset=utf-8";
+            await ctx.Response.WriteAsync("""
+            {
+              "name": "SpatialPlay · iOS 27",
+              "short_name": "SpatialPlay",
+              "start_url": "/",
+              "display": "standalone",
+              "background_color": "#000000",
+              "theme_color": "#000000",
+              "orientation": "any",
+              "icons": [
+                { "src": "/icon.png", "sizes": "192x192", "type": "image/png" },
+                { "src": "/icon.png", "sizes": "512x512", "type": "image/png" }
+              ]
+            }
+            """);
+        });
+
+        app.MapGet("/sw.js", async ctx =>
+        {
+            ctx.Response.ContentType = "application/javascript; charset=utf-8";
+            await ctx.Response.WriteAsync("self.addEventListener('install',e=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',e=>{});");
+        });
+
+        app.MapGet("/icon.png", async ctx =>
+        {
+            var data = ReadEmbeddedResource("icon.png");
+            if (data != null)
+            {
+                ctx.Response.ContentType = "image/png";
+                ctx.Response.Headers["Cache-Control"] = "public, max-age=86400";
+                await ctx.Response.Body.WriteAsync(data);
+                return;
+            }
+            ctx.Response.StatusCode = 404;
+        });
+
+        app.MapGet("/api/info", () =>
+        {
+            var snap = GetDashboardSnapshot();
+            return Results.Json(new
+            {
+                name = Environment.MachineName,
+                app = "TikTokLAN",
+                version = AppVersion,
+                ip = LanDiscovery.GetPrimaryLanIp(),
+                port = ServerPort,
+                totalVideos = snap.Total,
+                localVideos = snap.Local,
+                cloudVideos = snap.Cloud,
+                hasFfmpeg = HasFfmpeg,
+                hasRclone = HasRclone,
+                rcloneConfigs = snap.Configs.Count,
+                rcloneSources = snap.Sources.Count
+            });
+        });
+
+        app.MapGet("/api/videos", (HttpContext ctx) =>
+        {
+            if (ctx.Request.Query["quick"] != "1") ScanLocalVideos();
+            var (scanning, _, _, _) = Rclone.GetCloudSnapshot();
+            ctx.Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0";
+            lock (_stateLock)
+            {
+                return Results.Json(new
+                {
+                    rootDirs = _rootDirs,
+                    hasFfmpeg = HasFfmpeg,
+                    hasRclone = HasRclone,
+                    cloudScanning = scanning,
+                    rcloneConfigs = _rcloneConfigs,
+                    rcloneSources = _rcloneSources,
+                    videos = _videos
+                });
+            }
+        });
+
+        app.MapPost("/api/watched", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var id = doc.RootElement.GetProperty("id").GetString() ?? "";
+            var watched = doc.RootElement.GetProperty("watched").GetBoolean();
+            lock (_stateLock)
+            {
+                if (watched) _watchedMap[id] = true; else _watchedMap.Remove(id);
+                if (_videoById.TryGetValue(id, out var v)) v.Watched = watched;
+                SaveStateLocked();
+            }
+            StateUpdated?.Invoke();
+            return Results.Json(new { ok = true });
+        });
+
+        app.MapPost("/api/favorite", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var id = doc.RootElement.GetProperty("id").GetString() ?? "";
+            var fav = doc.RootElement.GetProperty("favorite").GetBoolean();
+            lock (_stateLock)
+            {
+                if (fav) _favoriteMap[id] = true; else _favoriteMap.Remove(id);
+                if (_videoById.TryGetValue(id, out var v)) v.Favorite = fav;
+                SaveStateLocked();
+            }
+            return Results.Json(new { ok = true });
+        });
+
+        app.MapPost("/api/delete-one", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var id = doc.RootElement.GetProperty("id").GetString() ?? "";
+            VideoItem? v;
+            lock (_stateLock) _videoById.TryGetValue(id, out v);
+            if (v == null) return Results.NotFound();
+
+            var (ok, err) = await DeleteVideoItemAsync(v);
+            if (!ok) return Results.Json(new { ok = false, error = err });
+
+            lock (_stateLock)
+            {
+                _watchedMap.Remove(id);
+                _favoriteMap.Remove(id);
+                SaveStateLocked();
+            }
+            ScanLocalVideos();
+            return Results.Json(new { ok = true });
+        });
+
+        app.MapPost("/api/delete-watched", async () =>
+        {
+            List<VideoItem> targets;
+            lock (_stateLock) targets = _videos.Where(v => v.Watched && !v.Favorite).ToList();
+
+            int deleted = 0;
+            long freed = 0;
+            var failed = new List<string>();
+
+            foreach (var v in targets)
+            {
+                var (ok, err) = await DeleteVideoItemAsync(v);
+                if (ok)
+                {
+                    deleted++;
+                    freed += v.Size;
+                    lock (_stateLock) _watchedMap.Remove(v.Id);
+                }
+                else
+                {
+                    failed.Add($"{v.Name} ({err})");
+                }
+            }
+            SaveState();
+            ScanLocalVideos();
+            return Results.Json(new { ok = true, deletedCount = deleted, freedBytes = freed, failedFiles = failed });
+        });
+
+        app.MapGet("/api/rescan", async (HttpContext ctx) =>
+        {
+            ScanLocalVideos();
+            if (ctx.Request.Query["cloud"] != "0") await Rclone.ScanSourcesAsync();
+            var (scanning, _, _, _) = Rclone.GetCloudSnapshot();
+            lock (_stateLock)
+            {
+                return Results.Json(new
+                {
+                    rootDirs = _rootDirs,
+                    hasFfmpeg = HasFfmpeg,
+                    hasRclone = HasRclone,
+                    cloudScanning = scanning,
+                    rcloneConfigs = _rcloneConfigs,
+                    rcloneSources = _rcloneSources,
+                    videos = _videos
+                });
+            }
+        });
+
+        app.MapPost("/api/dirs", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var action = doc.RootElement.GetProperty("action").GetString() ?? "";
+            var dir = doc.RootElement.GetProperty("dir").GetString() ?? "";
+            if (action == "add")
+            {
+                var (ok, err) = AddLocalDir(dir);
+                if (!ok) return Results.Json(new { ok = false, error = err });
+            }
+            else if (action == "remove")
+            {
+                RemoveLocalDir(dir);
+            }
+            lock (_stateLock) return Results.Json(new { ok = true, rootDirs = _rootDirs });
+        });
+
+        // Rclone REST APIs (used by iOS App & PWA)
+        app.MapGet("/api/rclone/detect", () =>
+        {
+            var (ok, exePath) = Rclone.CheckDefaultRclone();
+            return Results.Json(new { hasRclone = ok, defaultExe = exePath, detectedConfs = Rclone.DetectLocalConfFiles() });
+        });
+
+        app.MapGet("/api/rclone/configs", () =>
+        {
+            var (cfgs, srcs) = GetRcloneSnapshot();
+            var (scanning, lastErr, cloudCnt, _) = Rclone.GetCloudSnapshot();
+            return Results.Json(new { configs = cfgs, sources = srcs, scanning, lastError = lastErr, cloudCount = cloudCnt });
+        });
+
+        app.MapPost("/api/rclone/configs", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var action = root.GetProperty("action").GetString() ?? "";
+            if (action is "add" or "update")
+            {
+                var id = root.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+                var name = root.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+                var conf = root.TryGetProperty("configPath", out var cEl) ? cEl.GetString() ?? "" : "";
+                var exe = root.TryGetProperty("rcloneExe", out var eEl) ? eEl.GetString() ?? "" : "";
+                var proxy = root.TryGetProperty("proxy", out var pEl) ? pEl.GetString() ?? "" : "";
+                var (ok, saved, err) = SaveRcloneConfig(action == "update" ? id : null, name, conf, exe, proxy);
+                if (!ok) return Results.Json(new { ok = false, error = err });
+                var (cfgs, _) = GetRcloneSnapshot();
+                return Results.Json(new { ok = true, config = saved, configs = cfgs });
+            }
+            if (action == "delete")
+            {
+                var id = root.GetProperty("id").GetString() ?? "";
+                DeleteRcloneConfig(id);
+                var (cfgs, srcs) = GetRcloneSnapshot();
+                return Results.Json(new { ok = true, configs = cfgs, sources = srcs });
+            }
+            return Results.BadRequest();
+        });
+
+        app.MapGet("/api/rclone/remotes", async (HttpContext ctx) =>
+        {
+            var cfgId = ctx.Request.Query["configId"].ToString();
+            var cfg = GetRcloneConfigById(cfgId);
+            if (cfg == null) return Results.Json(new { ok = false, error = "配置不存在" });
+            var (ok, remotes, err) = await Rclone.ParseRemotesAsync(cfg);
+            return Results.Json(new { ok, remotes, error = err });
+        });
+
+        app.MapGet("/api/rclone/browse", async (HttpContext ctx) =>
+        {
+            var cfgId = ctx.Request.Query["configId"].ToString();
+            var remote = ctx.Request.Query["remote"].ToString();
+            var subPath = ctx.Request.Query["path"].ToString();
+            var cfg = GetRcloneConfigById(cfgId);
+            if (cfg == null) return Results.Json(new { ok = false, error = "配置不存在" });
+            var (ok, entries, err) = await Rclone.BrowseDirAsync(cfg, remote, subPath, ctx.RequestAborted);
+            return Results.Json(new { ok, path = subPath.Trim('/'), entries, error = err });
+        });
+
+        app.MapPost("/api/rclone/sources", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var action = root.GetProperty("action").GetString() ?? "";
+            if (action == "add")
+            {
+                var cfgId = root.GetProperty("configId").GetString() ?? "";
+                var remote = root.GetProperty("remote").GetString() ?? "";
+                var rPath = root.TryGetProperty("remotePath", out var rp) ? rp.GetString() ?? "" : "";
+                var label = root.TryGetProperty("label", out var lb) ? lb.GetString() ?? "" : "";
+                var (ok, err) = AddRcloneSource(cfgId, remote, rPath, label);
+                var (_, srcs) = GetRcloneSnapshot();
+                return Results.Json(new { ok, error = err, sources = srcs });
+            }
+            if (action == "remove")
+            {
+                var id = root.GetProperty("id").GetString() ?? "";
+                RemoveRcloneSource(id);
+                var (_, srcs) = GetRcloneSnapshot();
+                return Results.Json(new { ok = true, sources = srcs });
+            }
+            return Results.BadRequest();
+        });
+
+        app.MapPost("/api/rclone/rescan", async () =>
+        {
+            var err = await Rclone.ScanSourcesAsync();
+            if (err != null) return Results.Json(new { ok = false, error = err });
+            return Results.Json(new { ok = true });
+        });
+
+        app.MapGet("/api/rclone/updater", () => Results.Json(Rclone.GetUpdaterStatus()));
+
+        // HTTP 206 Range Video Streaming (Local + Rclone VFS Proxy)
+        app.MapMethods("/api/stream/{id}", ["GET", "HEAD"], async (HttpContext ctx, string id) =>
+        {
+            VideoItem? v;
+            lock (_stateLock) _videoById.TryGetValue(id, out v);
+            if (v == null) { ctx.Response.StatusCode = 404; return; }
+
+            if (v.SourceType == "rclone")
+            {
+                await Rclone.ProxyStreamAsync(ctx, v);
+                return;
+            }
+
+            if (!File.Exists(v.FullPath)) { ctx.Response.StatusCode = 404; return; }
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            await Results.File(v.FullPath, DetectContentType(v.Ext), enableRangeProcessing: true).ExecuteAsync(ctx);
+        });
+
+        // FFmpeg VOD HLS Streaming (NVENC/QSV/AMF + 64MB RAM Cache)
+        app.MapGet("/api/hls/{id}/{fileReq}", async (HttpContext ctx, string id, string fileReq) =>
+        {
+            await HandleHlsAsync(ctx, id, fileReq);
+        });
+
+        _webApp = app;
+        _ = Task.Run(async () =>
+        {
+            try { await app.RunAsync(); } catch { }
+        });
+    }
+
+    private async Task<(bool Ok, string Error)> DeleteVideoItemAsync(VideoItem v)
+    {
+        if (v.SourceType == "rclone")
+            return await Rclone.DeleteVideoAsync(v);
+
+        for (int i = 0; i < 6; i++)
+        {
+            try
+            {
+                if (File.Exists(v.FullPath)) File.Delete(v.FullPath);
+                return (true, "");
+            }
+            catch (Exception ex)
+            {
+                if (i == 5) return (false, ex.Message);
+                await Task.Delay(120);
+            }
+        }
+        return (false, "删除失败");
+    }
+
+    // =========================================================================
+    // FFmpeg Hardware-Accelerated VOD HLS Engine
+    // =========================================================================
+
+    private string GetBestEncoder()
+    {
+        lock (_hwLock)
+        {
+            if (_hwEncoder != null) return _hwEncoder;
+            foreach (var enc in new[] { "h264_nvenc", "h264_qsv", "h264_amf" })
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo("ffmpeg", $"-hide_banner -loglevel error -f lavfi -i color=c=black:s=256x256:d=0.1 -vframes 1 -c:v {enc} -f null -")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    using var p = Process.Start(psi);
+                    if (p != null && p.WaitForExit(4000) && p.ExitCode == 0)
+                    {
+                        _hwEncoder = enc;
+                        return enc;
+                    }
+                }
+                catch { }
+            }
+            _hwEncoder = "libx264";
+            return _hwEncoder;
+        }
+    }
+
+    private async Task<VideoMeta> ProbeMetaAsync(VideoItem v)
+    {
+        lock (_metaLock)
+        {
+            if (_metaCache.TryGetValue(v.Id, out var cached) && cached.Duration > 0)
+                return cached;
+        }
+
+        string inputSpec = v.FullPath;
+        if (v.SourceType == "rclone")
+        {
+            var (u, _) = await Rclone.GetInternalUrlAsync(v);
+            if (u == null) return new VideoMeta(60.0, "", "");
+            inputSpec = u;
+        }
+
+        var meta = new VideoMeta(60.0, "", "");
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "ffprobe",
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (var a in new[] { "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt", "-show_entries", "format=duration", "-of", "json", inputSpec })
+                psi.ArgumentList.Add(a);
+
+            using var p = Process.Start(psi);
+            if (p != null)
+            {
+                var outStr = await p.StandardOutput.ReadToEndAsync();
+                await p.WaitForExitAsync();
+                using var doc = JsonDocument.Parse(outStr);
+                double dur = 60.0;
+                if (doc.RootElement.TryGetProperty("format", out var fmt) &&
+                    fmt.TryGetProperty("duration", out var dEl) &&
+                    double.TryParse(dEl.GetString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedDur) &&
+                    parsedDur > 0)
+                {
+                    dur = parsedDur;
+                }
+                string codec = "", pix = "";
+                if (doc.RootElement.TryGetProperty("streams", out var streams) && streams.GetArrayLength() > 0)
+                {
+                    var s0 = streams[0];
+                    if (s0.TryGetProperty("codec_name", out var cEl)) codec = (cEl.GetString() ?? "").ToLowerInvariant();
+                    if (s0.TryGetProperty("pix_fmt", out var pEl)) pix = (pEl.GetString() ?? "").ToLowerInvariant();
+                }
+                meta = new VideoMeta(dur, codec, pix);
+            }
+        }
+        catch { }
+
+        lock (_metaLock) _metaCache[v.Id] = meta;
+        lock (_stateLock) v.Duration = meta.Duration;
+        return meta;
+    }
+
+    private async Task HandleHlsAsync(HttpContext ctx, string id, string fileReq)
+    {
+        VideoItem? v;
+        lock (_stateLock) _videoById.TryGetValue(id, out v);
+        if (v == null) { ctx.Response.StatusCode = 404; return; }
+        if (!HasFfmpeg) { ctx.Response.StatusCode = 503; await ctx.Response.WriteAsync("FFmpeg not found"); return; }
+
+        const double segLen = 4.0;
+        var mode = ctx.Request.Query["mode"].ToString();
+
+        if (fileReq == "index.m3u8")
+        {
+            var meta = await ProbeMetaAsync(v);
+            var q = string.IsNullOrEmpty(mode) ? "" : "?mode=" + mode;
+            var sb = new StringBuilder();
+            sb.AppendLine("#EXTM3U");
+            sb.AppendLine("#EXT-X-VERSION:3");
+            sb.AppendLine("#EXT-X-TARGETDURATION:4");
+            sb.AppendLine("#EXT-X-MEDIA-SEQUENCE:0");
+            sb.AppendLine("#EXT-X-PLAYLIST-TYPE:VOD");
+            int idx = 0;
+            for (double t = 0; t < meta.Duration; t += segLen)
+            {
+                double cur = Math.Min(segLen, meta.Duration - t);
+                sb.AppendLine($"#EXTINF:{cur.ToString("F3", System.Globalization.CultureInfo.InvariantCulture)},");
+                sb.AppendLine($"/api/hls/{id}/seg_{idx}.ts{q}");
+                idx++;
+            }
+            sb.AppendLine("#EXT-X-ENDLIST");
+            ctx.Response.ContentType = "application/vnd.apple.mpegurl";
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            await ctx.Response.WriteAsync(sb.ToString());
+            return;
+        }
+
+        if (fileReq.StartsWith("seg_") && fileReq.EndsWith(".ts") && int.TryParse(fileReq[4..^3], out int segIdx) && segIdx >= 0)
+        {
+            var cacheKey = $"{id}_{segIdx}_{mode}";
+            ctx.Response.ContentType = "video/MP2T";
+            ctx.Response.Headers["Cache-Control"] = "public, max-age=3600";
+
+            byte[]? cached;
+            lock (_segLock) _segCache.TryGetValue(cacheKey, out cached);
+            if (cached != null)
+            {
+                await ctx.Response.Body.WriteAsync(cached, ctx.RequestAborted);
+                return;
+            }
+
+            string inputSpec = v.FullPath;
+            if (v.SourceType == "rclone")
+            {
+                var (u, err) = await Rclone.GetInternalUrlAsync(v);
+                if (u == null) { ctx.Response.StatusCode = 502; await ctx.Response.WriteAsync(err); return; }
+                inputSpec = u;
+            }
+
+            var meta = await ProbeMetaAsync(v);
+            var enc = GetBestEncoder();
+            bool canCopy = mode != "transcode" && enc == "libx264" && meta.Codec == "h264" && (meta.PixFmt == "yuv420p" || string.IsNullOrEmpty(meta.PixFmt));
+
+            var data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, enc, canCopy, ctx.RequestAborted);
+            if (data.Length == 0 && !ctx.RequestAborted.IsCancellationRequested && (enc != "libx264" || canCopy))
+            {
+                data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, "libx264", false, ctx.RequestAborted);
+            }
+            if (data.Length > 0)
+            {
+                PutSegCache(cacheKey, data);
+                await ctx.Response.Body.WriteAsync(data, ctx.RequestAborted);
+            }
+            return;
+        }
+
+        ctx.Response.StatusCode = 404;
+    }
+
+    private void PutSegCache(string key, byte[] data)
+    {
+        if (data.Length == 0 || data.Length > MaxSegCacheBytes / 2) return;
+        lock (_segLock)
+        {
+            if (_segCache.ContainsKey(key)) return;
+            while (_segCacheSize + data.Length > MaxSegCacheBytes && _segOrder.Count > 0)
+            {
+                var old = _segOrder.Dequeue();
+                if (_segCache.Remove(old, out var oldBytes)) _segCacheSize -= oldBytes.Length;
+            }
+            _segCache[key] = data;
+            _segOrder.Enqueue(key);
+            _segCacheSize += data.Length;
+        }
+    }
+
+    private static async Task<byte[]> RunFfmpegSegmentAsync(string inputSpec, double start, double len, string encoder, bool copyVideo, CancellationToken ct)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var args = new List<string>
+        {
+            "-hide_banner", "-loglevel", "error",
+            "-ss", start.ToString("F3", inv),
+            "-i", inputSpec,
+            "-t", len.ToString("F3", inv),
+            "-output_ts_offset", start.ToString("F3", inv)
+        };
+
+        if (copyVideo)
+        {
+            args.AddRange(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+        }
+        else if (encoder == "h264_nvenc")
+        {
+            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=nv12", "-c:v", "h264_nvenc", "-preset", "fast", "-cq", "24", "-b:v", "4M", "-maxrate", "6M", "-bufsize", "8M", "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+        }
+        else if (encoder == "h264_qsv")
+        {
+            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=nv12", "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "24", "-b:v", "4M", "-maxrate", "6M", "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+        }
+        else if (encoder == "h264_amf")
+        {
+            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=nv12", "-c:v", "h264_amf", "-quality", "speed", "-b:v", "4M", "-maxrate", "6M", "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+        }
+        else
+        {
+            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-maxrate", "5M", "-bufsize", "8M", "-g", "30", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+        }
+
+        var psi = new ProcessStartInfo("ffmpeg")
+        {
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+
+        try
+        {
+            using var p = Process.Start(psi);
+            if (p == null) return [];
+            using var ms = new MemoryStream();
+            await p.StandardOutput.BaseStream.CopyToAsync(ms, ct);
+            await p.WaitForExitAsync(ct);
+            return p.ExitCode == 0 ? ms.ToArray() : [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+}

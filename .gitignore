@@ -5,6 +5,9 @@ watched_state.json
 rclone_cache/
 webview_data/
 bin/
+server/bin/
+server/obj/
+server/out/
 *.conf
 2.ico
 3.ico

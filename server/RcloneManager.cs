@@ -1,0 +1,833 @@
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+
+namespace SpatialPlayServer;
+
+public sealed class RcloneManager
+{
+    private sealed class ServeInstance
+    {
+        public string Key { get; init; } = "";
+        public string ConfigId { get; init; } = "";
+        public string Remote { get; init; } = "";
+        public string RcloneExe { get; init; } = "";
+        public string ConfigPath { get; init; } = "";
+        public string Proxy { get; init; } = "";
+        public int Port { get; init; }
+        public Process Process { get; init; } = null!;
+    }
+
+    private sealed class RcloneLsJsonItem
+    {
+        public string Path { get; set; } = "";
+        public string Name { get; set; } = "";
+        public long Size { get; set; }
+        public string ModTime { get; set; } = "";
+        public bool IsDir { get; set; }
+    }
+
+    private readonly ServerCore _core;
+    private readonly object _serveLock = new();
+    private readonly object _scanLock = new();
+    private readonly object _updaterLock = new();
+    private readonly Dictionary<string, ServeInstance> _servers = new();
+    private readonly HttpClient _loopbackClient;
+
+    private List<VideoItem> _cloudVideos = new();
+    private bool _scanning;
+    private string _lastScanError = "";
+
+    private bool _updaterBusy;
+    private string _updaterStage = "";
+    private int _updaterProgress;
+    private string _latestVersion = "";
+    private string _updaterError = "";
+
+    public event Action? StatusChanged;
+
+    public RcloneManager(ServerCore core)
+    {
+        _core = core;
+        var handler = new SocketsHttpHandler
+        {
+            UseProxy = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            MaxConnectionsPerServer = 32
+        };
+        _loopbackClient = new HttpClient(handler)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+    }
+
+    public string ManagedRclonePath => System.IO.Path.Combine(_core.ExeDir, "bin", "rclone.exe");
+
+    public (bool Scanning, string LastError, int CloudCount, List<VideoItem> Snapshot) GetCloudSnapshot()
+    {
+        lock (_scanLock)
+        {
+            return (_scanning, _lastScanError, _cloudVideos.Count, new List<VideoItem>(_cloudVideos));
+        }
+    }
+
+    public string? ResolveRcloneExe(string? customExe)
+    {
+        var custom = (customExe ?? "").Trim();
+        if (!string.IsNullOrEmpty(custom))
+        {
+            if (File.Exists(custom)) return custom;
+            var found = FindInPath(custom);
+            if (found != null) return found;
+            return null;
+        }
+        if (File.Exists(ManagedRclonePath)) return ManagedRclonePath;
+        var localExe = System.IO.Path.Combine(_core.ExeDir, "rclone.exe");
+        if (File.Exists(localExe)) return localExe;
+        return FindInPath("rclone.exe") ?? FindInPath("rclone");
+    }
+
+    public (bool Found, string Path) CheckDefaultRclone()
+    {
+        var p = ResolveRcloneExe(null);
+        return (p != null, p ?? "");
+    }
+
+    private static string? FindInPath(string fileName)
+    {
+        var env = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in env.Split(System.IO.Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                var p = System.IO.Path.Combine(dir.Trim(), fileName);
+                if (File.Exists(p)) return p;
+                if (!fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    var p2 = p + ".exe";
+                    if (File.Exists(p2)) return p2;
+                }
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private static void ConfigureRcloneProxyEnv(ProcessStartInfo psi, string? proxy)
+    {
+        foreach (var k in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy" })
+        {
+            psi.Environment.Remove(k);
+        }
+        var p = (proxy ?? "").Trim();
+        if (!string.IsNullOrEmpty(p))
+        {
+            psi.Environment["HTTP_PROXY"] = p;
+            psi.Environment["HTTPS_PROXY"] = p;
+            psi.Environment["ALL_PROXY"] = p;
+            psi.Environment["http_proxy"] = p;
+            psi.Environment["https_proxy"] = p;
+            psi.Environment["all_proxy"] = p;
+            psi.Environment["NO_PROXY"] = "127.0.0.1,localhost";
+            psi.Environment["no_proxy"] = "127.0.0.1,localhost";
+        }
+    }
+
+    private async Task<(bool Ok, string Output, string Error)> RunRcloneAsync(RcloneConfig cfg, IEnumerable<string> args, int timeoutSeconds = 30, CancellationToken ct = default)
+    {
+        var exe = ResolveRcloneExe(cfg.RcloneExe);
+        if (exe == null)
+            return (false, "", "未找到 rclone.exe，请在「系统与更新」中点击自动下载");
+        if (string.IsNullOrWhiteSpace(cfg.ConfigPath) || !File.Exists(cfg.ConfigPath))
+            return (false, "", "rclone 配置文件路径不存在");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = exe,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add("--config");
+        psi.ArgumentList.Add(cfg.ConfigPath);
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        ConfigureRcloneProxyEnv(psi, cfg.Proxy);
+
+        using var proc = Process.Start(psi);
+        if (proc == null) return (false, "", "启动 rclone 进程失败");
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+        var outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+        var errTask = proc.StandardError.ReadToEndAsync(cts.Token);
+
+        try
+        {
+            await proc.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(true); } catch { }
+            return (false, "", "rclone 执行超时，请检查代理或网络连接");
+        }
+
+        var stdout = await outTask;
+        var stderr = await errTask;
+        if (proc.ExitCode != 0)
+        {
+            var msg = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+            msg = msg.Trim();
+            if (msg.Length > 260) msg = msg[..260] + "...";
+            return (false, stdout, string.IsNullOrEmpty(msg) ? $"rclone 退出码 {proc.ExitCode}" : msg);
+        }
+        return (true, stdout, "");
+    }
+
+    public async Task<(bool Ok, List<RcloneRemoteInfo> Remotes, string Error)> ParseRemotesAsync(RcloneConfig cfg)
+    {
+        var list = new List<RcloneRemoteInfo>();
+        try
+        {
+            if (File.Exists(cfg.ConfigPath))
+            {
+                RcloneRemoteInfo? cur = null;
+                foreach (var rawLine in await File.ReadAllLinesAsync(cfg.ConfigPath))
+                {
+                    var line = rawLine.Trim();
+                    if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith(';')) continue;
+                    if (line.StartsWith('[') && line.EndsWith(']'))
+                    {
+                        var name = line[1..^1].Trim();
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            cur = new RcloneRemoteInfo { Name = name };
+                            list.Add(cur);
+                        }
+                        continue;
+                    }
+                    if (cur != null && string.IsNullOrEmpty(cur.Type))
+                    {
+                        var idx = line.IndexOf('=');
+                        if (idx > 0 && line[..idx].Trim().Equals("type", StringComparison.OrdinalIgnoreCase))
+                        {
+                            cur.Type = line[(idx + 1)..].Trim();
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        if (list.Count > 0) return (true, list, "");
+
+        var (ok, output, err) = await RunRcloneAsync(cfg, ["listremotes"], 12);
+        if (!ok) return (false, list, err);
+        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var name = line.Trim().TrimEnd(':');
+            if (!string.IsNullOrEmpty(name))
+                list.Add(new RcloneRemoteInfo { Name = name });
+        }
+        return (true, list, "");
+    }
+
+    private static string FormatTarget(string remote, string remotePath)
+    {
+        var r = remote.Trim().TrimEnd(':');
+        var p = (remotePath ?? "").Trim().Replace('\\', '/').Trim('/');
+        return string.IsNullOrEmpty(p) ? r + ":" : $"{r}:{p}";
+    }
+
+    public async Task<(bool Ok, List<RcloneBrowseEntry> Entries, string Error)> BrowseDirAsync(RcloneConfig cfg, string remote, string subPath, CancellationToken ct = default)
+    {
+        var target = FormatTarget(remote, subPath);
+        var (ok, output, err) = await RunRcloneAsync(cfg, ["lsjson", "--dirs-only", "--no-modtime", "--no-mimetype", target], 25, ct);
+        if (!ok) return (false, new List<RcloneBrowseEntry>(), err);
+
+        try
+        {
+            var raw = JsonSerializer.Deserialize<List<RcloneLsJsonItem>>(output) ?? new();
+            var basePath = (subPath ?? "").Trim().Replace('\\', '/').Trim('/');
+            var entries = raw
+                .Where(x => x.IsDir)
+                .Select(x => new RcloneBrowseEntry
+                {
+                    Name = x.Name,
+                    Path = string.IsNullOrEmpty(basePath) ? x.Name : $"{basePath}/{x.Name}",
+                    IsDir = true
+                })
+                .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return (true, entries, "");
+        }
+        catch (Exception ex)
+        {
+            return (false, new List<RcloneBrowseEntry>(), "解析网盘目录失败: " + ex.Message);
+        }
+    }
+
+    public async Task<string?> ScanSourcesAsync()
+    {
+        lock (_scanLock) { _scanning = true; }
+        StatusChanged?.Invoke();
+
+        var (cfgs, srcs) = _core.GetRcloneSnapshot();
+        var cfgMap = cfgs.Where(c => c.Enabled).ToDictionary(c => c.Id);
+
+        var collected = new List<VideoItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string firstErr = "";
+
+        foreach (var src in srcs.Where(s => s.Enabled))
+        {
+            if (!cfgMap.TryGetValue(src.ConfigId, out var cfg)) continue;
+            var target = FormatTarget(src.Remote, src.RemotePath);
+            var (ok, output, err) = await RunRcloneAsync(cfg, ["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", target], 90);
+            if (!ok)
+            {
+                if (string.IsNullOrEmpty(firstErr)) firstErr = $"{src.Label}: {err}";
+                continue;
+            }
+
+            List<RcloneLsJsonItem>? items;
+            try { items = JsonSerializer.Deserialize<List<RcloneLsJsonItem>>(output); }
+            catch (Exception ex)
+            {
+                if (string.IsNullOrEmpty(firstErr)) firstErr = $"{src.Label}: {ex.Message}";
+                continue;
+            }
+            if (items == null) continue;
+
+            var basePath = (src.RemotePath ?? "").Trim().Replace('\\', '/').Trim('/');
+            var folderLabel = string.IsNullOrWhiteSpace(src.Label)
+                ? (string.IsNullOrEmpty(basePath) ? src.Remote : $"{src.Remote}:{basePath.Split('/').Last()}")
+                : src.Label.Trim();
+            var sourceLabel = string.IsNullOrWhiteSpace(cfg.Name) ? src.Remote : cfg.Name;
+
+            foreach (var it in items)
+            {
+                if (it.IsDir || it.Size <= 0) continue;
+                var ext = System.IO.Path.GetExtension(it.Name).ToLowerInvariant();
+                if (!ServerCore.SupportedExts.Contains(ext)) continue;
+
+                var relPath = it.Path.Replace('\\', '/').TrimStart('/');
+                var fullRemotePath = string.IsNullOrEmpty(basePath) ? relPath : $"{basePath}/{relPath}";
+                var dedupKey = $"{cfg.Id}|{src.Remote}|{fullRemotePath}";
+                if (!seen.Add(dedupKey)) continue;
+
+                var id = ServerCore.MakeId($"rclone://{cfg.Id}/{src.Remote}/{fullRemotePath}");
+                long modUnix = 0;
+                if (DateTimeOffset.TryParse(it.ModTime, out var dto)) modUnix = dto.ToUnixTimeSeconds();
+
+                collected.Add(new VideoItem
+                {
+                    Id = id,
+                    Name = it.Name,
+                    RelPath = relPath,
+                    Folder = folderLabel,
+                    SourceType = "rclone",
+                    SourceLabel = sourceLabel,
+                    RcloneCfgId = cfg.Id,
+                    RcloneRemote = src.Remote,
+                    RclonePath = fullRemotePath,
+                    Ext = ext,
+                    Size = it.Size,
+                    ModTime = modUnix,
+                    NeedsHls = !ServerCore.NativeIosExts.Contains(ext)
+                });
+            }
+        }
+
+        lock (_scanLock)
+        {
+            _cloudVideos = collected;
+            _lastScanError = firstErr;
+            _scanning = false;
+        }
+
+        _core.RebuildMergedVideos();
+        StatusChanged?.Invoke();
+        return string.IsNullOrEmpty(firstErr) ? null : firstErr;
+    }
+
+    public async Task<(bool Ok, string Error)> DeleteVideoAsync(VideoItem v)
+    {
+        var cfg = _core.GetRcloneConfigById(v.RcloneCfgId ?? "");
+        if (cfg == null) return (false, "找不到对应的 rclone 配置");
+        var target = FormatTarget(v.RcloneRemote ?? "", v.RclonePath ?? "");
+        var (ok, _, err) = await RunRcloneAsync(cfg, ["deletefile", target], 30);
+        if (ok)
+        {
+            lock (_scanLock)
+            {
+                _cloudVideos.RemoveAll(x => x.Id == v.Id);
+            }
+        }
+        return (ok, err);
+    }
+
+    private static int FindFreeLoopbackPort()
+    {
+        var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        int port = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return port;
+    }
+
+    public async Task<(string? Url, string Error)> GetInternalUrlAsync(VideoItem v)
+    {
+        var cfg = _core.GetRcloneConfigById(v.RcloneCfgId ?? "");
+        if (cfg == null) return (null, "找不到对应的 rclone 配置");
+        var exe = ResolveRcloneExe(cfg.RcloneExe);
+        if (exe == null) return (null, "未找到 rclone.exe");
+
+        var remote = (v.RcloneRemote ?? "").Trim().TrimEnd(':');
+        var key = $"{cfg.Id}|{remote}";
+        ServeInstance? inst;
+
+        lock (_serveLock)
+        {
+            if (_servers.TryGetValue(key, out inst))
+            {
+                bool alive = !inst.Process.HasExited;
+                bool same = inst.Proxy == cfg.Proxy && inst.ConfigPath == cfg.ConfigPath && inst.RcloneExe == exe;
+                if (alive && same)
+                {
+                    return ($"http://127.0.0.1:{inst.Port}/{EscapeUrlSegments(v.RclonePath ?? "")}", "");
+                }
+                try { inst.Process.Kill(true); } catch { }
+                _servers.Remove(key);
+            }
+
+            int port = FindFreeLoopbackPort();
+            var cacheDir = System.IO.Path.Combine(_core.ExeDir, "rclone_cache", cfg.Id);
+            Directory.CreateDirectory(cacheDir);
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            foreach (var arg in new[]
+            {
+                "serve", "http", remote + ":",
+                "--config", cfg.ConfigPath,
+                "--addr", $"127.0.0.1:{port}",
+                "--read-only",
+                "--vfs-cache-mode", "full",
+                "--cache-dir", cacheDir,
+                "--vfs-cache-max-size", "4G",
+                "--vfs-cache-max-age", "24h",
+                "--vfs-read-chunk-size", "16M",
+                "--vfs-read-chunk-size-limit", "128M",
+                "--vfs-read-ahead", "64M",
+                "--buffer-size", "32M",
+                "--dir-cache-time", "30m"
+            })
+            {
+                psi.ArgumentList.Add(arg);
+            }
+            ConfigureRcloneProxyEnv(psi, cfg.Proxy);
+
+            var proc = Process.Start(psi);
+            if (proc == null) return (null, "启动 rclone serve 失败");
+
+            // Drain stdout/stderr so buffers never block
+            _ = Task.Run(async () => { try { await proc.StandardOutput.ReadToEndAsync(); } catch { } });
+            _ = Task.Run(async () => { try { await proc.StandardError.ReadToEndAsync(); } catch { } });
+
+            inst = new ServeInstance
+            {
+                Key = key,
+                ConfigId = cfg.Id,
+                Remote = remote,
+                RcloneExe = exe,
+                ConfigPath = cfg.ConfigPath,
+                Proxy = cfg.Proxy,
+                Port = port,
+                Process = proc
+            };
+            _servers[key] = inst;
+        }
+
+        // Wait up to 10s for loopback port readiness
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (inst.Process.HasExited)
+                return (null, "rclone serve 启动失败退出，请检查配置或代理");
+            try
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, inst.Port);
+                return ($"http://127.0.0.1:{inst.Port}/{EscapeUrlSegments(v.RclonePath ?? "")}", "");
+            }
+            catch
+            {
+                await Task.Delay(120);
+            }
+        }
+        return (null, "等待 rclone 流媒体服务超时");
+    }
+
+    private static string EscapeUrlSegments(string p)
+    {
+        var clean = p.Replace('\\', '/').TrimStart('/');
+        return string.Join('/', clean.Split('/').Select(Uri.EscapeDataString));
+    }
+
+    public async Task ProxyStreamAsync(HttpContext ctx, VideoItem v)
+    {
+        var (url, err) = await GetInternalUrlAsync(v);
+        if (url == null)
+        {
+            ctx.Response.StatusCode = 502;
+            await ctx.Response.WriteAsync(err);
+            return;
+        }
+
+        using var req = new HttpRequestMessage(new HttpMethod(ctx.Request.Method), url);
+        foreach (var h in new[] { "Range", "If-Range", "If-Modified-Since", "If-None-Match" })
+        {
+            if (ctx.Request.Headers.TryGetValue(h, out var val) && !string.IsNullOrEmpty(val))
+                req.Headers.TryAddWithoutValidation(h, val.ToString());
+        }
+
+        using var resp = await _loopbackClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
+        ctx.Response.StatusCode = (int)resp.StatusCode;
+        ctx.Response.Headers["Accept-Ranges"] = "bytes";
+        ctx.Response.Headers["Cache-Control"] = "no-store";
+        ctx.Response.ContentType = ServerCore.DetectContentType(v.Ext);
+
+        if (resp.Content.Headers.ContentLength.HasValue)
+            ctx.Response.ContentLength = resp.Content.Headers.ContentLength.Value;
+        if (resp.Content.Headers.ContentRange != null)
+            ctx.Response.Headers["Content-Range"] = resp.Content.Headers.ContentRange.ToString();
+        if (resp.Headers.ETag != null)
+            ctx.Response.Headers["ETag"] = resp.Headers.ETag.ToString();
+
+        if (!HttpMethods.IsHead(ctx.Request.Method))
+        {
+            await using var stream = await resp.Content.ReadAsStreamAsync(ctx.RequestAborted);
+            await stream.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
+        }
+    }
+
+    public void StopServersForConfig(string configId)
+    {
+        lock (_serveLock)
+        {
+            var keys = _servers.Where(kv => kv.Value.ConfigId == configId).Select(kv => kv.Key).ToList();
+            foreach (var k in keys)
+            {
+                try { _servers[k].Process.Kill(true); } catch { }
+                _servers.Remove(k);
+            }
+        }
+    }
+
+    public void StopAllServers()
+    {
+        lock (_serveLock)
+        {
+            foreach (var inst in _servers.Values)
+            {
+                try { inst.Process.Kill(true); } catch { }
+            }
+            _servers.Clear();
+        }
+    }
+
+    public List<string> DetectLocalConfFiles()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var res = new List<string>();
+
+        void ScanDir(string? dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return;
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(dir, "*.conf"))
+                {
+                    if (seen.Add(f)) res.Add(f);
+                }
+            }
+            catch { }
+        }
+
+        var (ok, exePath) = CheckDefaultRclone();
+        if (ok) ScanDir(System.IO.Path.GetDirectoryName(exePath));
+        ScanDir(_core.ExeDir);
+        ScanDir(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "rclone"));
+        ScanDir(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "rclone"));
+        return res;
+    }
+
+    // =========================================================================
+    // Auto-Downloader & 7-Day Periodic Updater for rclone.exe
+    // =========================================================================
+
+    public string GetInstalledVersion(string exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return "";
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = "version",
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return "";
+            var line = p.StandardOutput.ReadLine() ?? "";
+            p.WaitForExit(3000);
+            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length >= 2 && parts[1].StartsWith('v') ? parts[1].Trim() : line.Trim();
+        }
+        catch { return ""; }
+    }
+
+    public RcloneUpdaterStatus GetUpdaterStatus()
+    {
+        var (ok, installedPath) = CheckDefaultRclone();
+        var installedVer = ok ? GetInstalledVersion(installedPath) : "";
+        var (autoUp, upProxy, lastCheck) = _core.GetUpdaterSettings();
+
+        lock (_updaterLock)
+        {
+            bool hasUp = (!ok && !string.IsNullOrEmpty(_latestVersion)) ||
+                         (ok && !string.IsNullOrEmpty(_latestVersion) && !string.IsNullOrEmpty(installedVer) &&
+                          !string.Equals(_latestVersion, installedVer, StringComparison.OrdinalIgnoreCase));
+
+            return new RcloneUpdaterStatus
+            {
+                InstalledPath = installedPath,
+                ManagedPath = ManagedRclonePath,
+                InstalledVersion = installedVer,
+                LatestVersion = _latestVersion,
+                HasUpdate = hasUp,
+                Busy = _updaterBusy,
+                Stage = _updaterStage,
+                Progress = _updaterProgress,
+                LastCheck = lastCheck,
+                AutoUpdate = autoUp,
+                UpdateProxy = upProxy,
+                LastError = _updaterError
+            };
+        }
+    }
+
+    public void StartAutoUpdateLoop(CancellationToken ct)
+    {
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(3000, ct); } catch { return; }
+
+            var (ok, _) = CheckDefaultRclone();
+            var (autoUp, _, lastCheck) = _core.GetUpdaterSettings();
+            var age = DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(lastCheck);
+
+            if (!ok)
+            {
+                await CheckOrUpdateAsync(downloadIfNeeded: true, ct);
+            }
+            else if (autoUp && age > TimeSpan.FromDays(7))
+            {
+                await CheckOrUpdateAsync(downloadIfNeeded: true, ct);
+            }
+
+            while (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(TimeSpan.FromHours(12), ct); } catch { break; }
+                var (au, _, lc) = _core.GetUpdaterSettings();
+                if (au && DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(lc) > TimeSpan.FromDays(7))
+                {
+                    await CheckOrUpdateAsync(downloadIfNeeded: true, ct);
+                }
+            }
+        }, ct);
+    }
+
+    private static HttpClient CreateUpdaterClient(string proxyStr, TimeSpan timeout)
+    {
+        var handler = new SocketsHttpHandler { UseProxy = false };
+        var p = (proxyStr ?? "").Trim();
+        if (!string.IsNullOrEmpty(p) && Uri.TryCreate(p, UriKind.Absolute, out var uri))
+        {
+            handler.UseProxy = true;
+            handler.Proxy = new WebProxy(uri);
+        }
+        var client = new HttpClient(handler) { Timeout = timeout };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("SpatialPlay-Updater/2.2");
+        return client;
+    }
+
+    public async Task CheckOrUpdateAsync(bool downloadIfNeeded, CancellationToken ct = default)
+    {
+        lock (_updaterLock)
+        {
+            if (_updaterBusy) return;
+            _updaterBusy = true;
+            _updaterStage = "正在检查 GitHub 最新版本...";
+            _updaterProgress = 5;
+            _updaterError = "";
+        }
+        StatusChanged?.Invoke();
+
+        try
+        {
+            var (_, upProxy, _) = _core.GetUpdaterSettings();
+            using var apiClient = CreateUpdaterClient(upProxy, TimeSpan.FromSeconds(25));
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/rclone/rclone/releases/latest");
+            req.Headers.Accept.ParseAdd("application/vnd.github+json");
+
+            using var resp = await apiClient.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode)
+                throw new Exception($"GitHub API 返回 HTTP {(int)resp.StatusCode}");
+
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            var tag = doc.RootElement.GetProperty("tag_name").GetString() ?? "";
+            string dlUrl = "";
+            foreach (var asset in doc.RootElement.GetProperty("assets").EnumerateArray())
+            {
+                var name = (asset.GetProperty("name").GetString() ?? "").ToLowerInvariant();
+                if (name.EndsWith("-windows-amd64.zip"))
+                {
+                    dlUrl = asset.GetProperty("browser_download_url").GetString() ?? "";
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(dlUrl))
+                throw new Exception("未找到 windows-amd64 官方安装包");
+
+            lock (_updaterLock)
+            {
+                _latestVersion = tag;
+                _updaterProgress = 15;
+            }
+            _core.SetLastRcloneCheck(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+
+            var (ok, curExe) = CheckDefaultRclone();
+            var curVer = ok ? GetInstalledVersion(curExe) : "";
+            bool upToDate = ok && string.Equals(curVer, tag, StringComparison.OrdinalIgnoreCase) && (File.Exists(ManagedRclonePath) || !downloadIfNeeded);
+
+            if (!downloadIfNeeded || upToDate)
+            {
+                lock (_updaterLock)
+                {
+                    _updaterStage = upToDate ? $"已是最新版本 ({tag})" : $"发现新版本 {tag}（当前 {curVer}）";
+                    _updaterProgress = 100;
+                }
+                return;
+            }
+
+            lock (_updaterLock)
+            {
+                _updaterStage = $"正在下载 rclone {tag} ...";
+                _updaterProgress = 20;
+            }
+            StatusChanged?.Invoke();
+
+            var binDir = System.IO.Path.GetDirectoryName(ManagedRclonePath)!;
+            Directory.CreateDirectory(binDir);
+            var tmpZip = System.IO.Path.Combine(binDir, "rclone_download.zip");
+
+            using var dlClient = CreateUpdaterClient(upProxy, TimeSpan.FromMinutes(5));
+            using (var dlResp = await dlClient.GetAsync(dlUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+            {
+                dlResp.EnsureSuccessStatusCode();
+                long total = dlResp.Content.Headers.ContentLength ?? -1;
+                long written = 0;
+                await using var netStream = await dlResp.Content.ReadAsStreamAsync(ct);
+                await using var fs = File.Create(tmpZip);
+                var buf = new byte[65536];
+                int n;
+                int lastReported = 20;
+                while ((n = await netStream.ReadAsync(buf, ct)) > 0)
+                {
+                    await fs.WriteAsync(buf.AsMemory(0, n), ct);
+                    written += n;
+                    if (total > 0)
+                    {
+                        int pct = 20 + (int)(written * 65 / total);
+                        if (pct != lastReported)
+                        {
+                            lastReported = pct;
+                            lock (_updaterLock)
+                            {
+                                _updaterProgress = pct;
+                                _updaterStage = $"正在下载 rclone {tag} ({written * 100 / total}%)...";
+                            }
+                            StatusChanged?.Invoke();
+                        }
+                    }
+                }
+            }
+
+            lock (_updaterLock)
+            {
+                _updaterStage = "正在解压并安装 rclone.exe ...";
+                _updaterProgress = 88;
+            }
+            StatusChanged?.Invoke();
+
+            var tmpExe = ManagedRclonePath + ".new";
+            using (var zip = ZipFile.OpenRead(tmpZip))
+            {
+                var entry = zip.Entries.FirstOrDefault(e => e.Name.Equals("rclone.exe", StringComparison.OrdinalIgnoreCase))
+                            ?? throw new Exception("压缩包中未找到 rclone.exe");
+                entry.ExtractToFile(tmpExe, overwrite: true);
+            }
+            try { File.Delete(tmpZip); } catch { }
+
+            StopAllServers();
+            await Task.Delay(250, ct);
+
+            var bakExe = ManagedRclonePath + ".bak";
+            try { File.Delete(bakExe); } catch { }
+            if (File.Exists(ManagedRclonePath)) File.Move(ManagedRclonePath, bakExe, true);
+            File.Move(tmpExe, ManagedRclonePath, true);
+            try { File.Delete(bakExe); } catch { }
+
+            _core.MarkRcloneAvailable();
+            lock (_updaterLock)
+            {
+                _updaterStage = $"已更新至 rclone {tag}";
+                _updaterProgress = 100;
+                _updaterError = "";
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_updaterLock)
+            {
+                _updaterError = ex.Message;
+                _updaterStage = "更新失败";
+                _updaterProgress = 0;
+            }
+        }
+        finally
+        {
+            lock (_updaterLock) { _updaterBusy = false; }
+            StatusChanged?.Invoke();
+        }
+    }
+}
