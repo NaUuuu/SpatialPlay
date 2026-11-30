@@ -89,7 +89,7 @@ public sealed class MainWindow : Window
     private readonly TextBlock _brwStatusText = new();
     private readonly GapStackPanel _brwDirList = new() { Spacing = 6 };
 
-    // System & Updater controls
+    // System & External Tool Updater controls (Rclone + FFmpeg)
     private readonly TextBlock _upPathDesc = new();
     private readonly TextBlock _upCurVer = new();
     private readonly TextBlock _upLatestVer = new();
@@ -99,6 +99,17 @@ public sealed class MainWindow : Window
     private readonly TextBlock _upErrText = new();
     private readonly WpfButton _btnCheckUp = new();
     private readonly WpfButton _btnRunUp = new();
+
+    private readonly TextBlock _ffPathDesc = new();
+    private readonly TextBlock _ffCurVer = new();
+    private readonly TextBlock _ffLatestVer = new();
+    private readonly TextBlock _ffStageText = new();
+    private readonly Border _ffProgressFill = new();
+    private readonly Grid _ffProgressTrack = new();
+    private readonly TextBlock _ffErrText = new();
+    private readonly WpfButton _btnCheckFf = new();
+    private readonly WpfButton _btnRunFf = new();
+
     private readonly WpfCheckBox _chkRcloneAutoUp = new();
     private readonly WpfTextBox _upProxyInput = new();
     private readonly WpfCheckBox _chkWinAutoStart = new();
@@ -747,99 +758,58 @@ public sealed class MainWindow : Window
     private ScrollViewer BuildSystemPage()
     {
         var stack = new GapStackPanel { Spacing = 14 };
-        stack.Children.Add(MakePageHeader("系统设置与 rclone 自动更新", "自动从 GitHub 官方源下载并每 7 天定期更新 rclone.exe", "立即下载 / 更新", async () =>
+        stack.Children.Add(MakePageHeader("系统与外部工具自动更新", "自动下载并每 7 天定期更新 rclone.exe 与 ffmpeg.exe/ffprobe.exe 到程序 bin 目录", "一键更新全部工具", async () =>
         {
-            await _core.Rclone.CheckOrUpdateAsync(downloadIfNeeded: true);
+            ShowToast("开始通过代理检查并更新全部外部工具...");
+            await Task.WhenAll(
+                _core.Rclone.CheckOrUpdateAsync(downloadIfNeeded: true),
+                _core.Ffmpeg.CheckOrUpdateAsync(downloadIfNeeded: true)
+            );
+            ShowToast("外部工具检查与更新完成");
         }));
 
-        var upBody = new GapStackPanel { Spacing = 12 };
-        _upPathDesc.FontSize = 11.5;
-        _upPathDesc.TextWrapping = TextWrapping.Wrap;
-        _secondaryTexts.Add(_upPathDesc);
-        upBody.Children.Add(_upPathDesc);
-
-        var verGrid = new Grid();
-        verGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        verGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        verGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var c1 = MakeSubCard();
-        c1.Padding = new Thickness(12, 10, 12, 10);
-        var s1 = new GapStackPanel { Spacing = 2 };
-        var l1 = new TextBlock { Text = "当前已安装版本", FontSize = 11 };
-        _secondaryTexts.Add(l1);
-        _upCurVer.FontSize = 15; _upCurVer.FontWeight = FontWeights.Bold;
-        _primaryTexts.Add(_upCurVer);
-        s1.Children.Add(l1); s1.Children.Add(_upCurVer);
-        c1.Child = s1;
-        Grid.SetColumn(c1, 0);
-        verGrid.Children.Add(c1);
-
-        var c2 = MakeSubCard();
-        c2.Padding = new Thickness(12, 10, 12, 10);
-        var s2 = new GapStackPanel { Spacing = 2 };
-        var l2 = new TextBlock { Text = "GitHub 最新版本", FontSize = 11 };
-        _secondaryTexts.Add(l2);
-        _upLatestVer.FontSize = 15; _upLatestVer.FontWeight = FontWeights.Bold;
-        _primaryTexts.Add(_upLatestVer);
-        s2.Children.Add(l2); s2.Children.Add(_upLatestVer);
-        c2.Child = s2;
-        Grid.SetColumn(c2, 2);
-        verGrid.Children.Add(c2);
-        upBody.Children.Add(verGrid);
-
-        // Progress Bar
-        _upStageText.FontSize = 12;
-        _secondaryTexts.Add(_upStageText);
-        upBody.Children.Add(_upStageText);
-
-        _upProgressTrack.Height = 6;
-        var trackBg = new Border { CornerRadius = new CornerRadius(3), Background = new SolidColorBrush(WpfColor.FromArgb(40, 128, 140, 160)) };
-        _upProgressFill.CornerRadius = new CornerRadius(3);
-        _upProgressFill.HorizontalAlignment = WpfHorizontalAlignment.Left;
-        _upProgressFill.Width = 0;
-        _upProgressFill.Background = new SolidColorBrush(WpfColor.FromRgb(0, 120, 212));
-        _upProgressTrack.Children.Add(trackBg);
-        _upProgressTrack.Children.Add(_upProgressFill);
-        upBody.Children.Add(_upProgressTrack);
-
-        _upErrText.FontSize = 12;
-        _upErrText.Foreground = new SolidColorBrush(WpfColor.FromRgb(220, 50, 75));
-        _upErrText.Visibility = Visibility.Collapsed;
-        _upErrText.TextWrapping = TextWrapping.Wrap;
-        upBody.Children.Add(_upErrText);
-
-        var btnRow = new GapStackPanel { Orientation = WpfOrientation.Horizontal, Spacing = 8 };
-        _btnCheckUp.Content = "检查最新版本";
-        _btnCheckUp.Click += async (_, _) => await _core.Rclone.CheckOrUpdateAsync(downloadIfNeeded: false);
-        _btnRunUp.Content = "立即下载 / 更新 rclone.exe";
-        _btnRunUp.Tag = "PrimaryButton";
-        _btnRunUp.Click += async (_, _) => await _core.Rclone.CheckOrUpdateAsync(downloadIfNeeded: true);
-        btnRow.Children.Add(_btnCheckUp);
-        btnRow.Children.Add(_btnRunUp);
-        upBody.Children.Add(btnRow);
-
-        _chkRcloneAutoUp.Content = "每 7 天定期自动检查并更新 rclone.exe（缺失时启动自动下载）";
+        // Shared Proxy & Periodic Auto-Update Card
+        var sharedBody = new GapStackPanel { Spacing = 10 };
+        _chkRcloneAutoUp.Content = "每 7 天定期自动检查并更新外部工具（rclone + FFmpeg，缺失时启动自动下载）";
         _chkRcloneAutoUp.Click += (_, _) =>
         {
             _core.UpdateRcloneUpdaterSettings(_chkRcloneAutoUp.IsChecked == true, _upProxyInput.Text);
-            ShowToast(_chkRcloneAutoUp.IsChecked == true ? "已开启 rclone 定期自动更新" : "已关闭 rclone 定期自动更新");
+            ShowToast(_chkRcloneAutoUp.IsChecked == true ? "已开启外部工具定期自动更新" : "已关闭外部工具定期自动更新");
         };
-        upBody.Children.Add(_chkRcloneAutoUp);
+        sharedBody.Children.Add(_chkRcloneAutoUp);
 
         var proxyRow = new DockPanel();
-        var saveProxyBtn = new WpfButton { Content = "保存更新代理", Margin = new Thickness(8, 0, 0, 0) };
+        var saveProxyBtn = new WpfButton { Content = "保存代理", Margin = new Thickness(8, 0, 0, 0) };
         saveProxyBtn.Click += (_, _) =>
         {
             _core.UpdateRcloneUpdaterSettings(_chkRcloneAutoUp.IsChecked == true, _upProxyInput.Text);
-            ShowToast("已保存 rclone 更新代理");
+            ShowToast("已保存外部工具下载/更新代理");
         };
         DockPanel.SetDock(saveProxyBtn, Dock.Right);
         proxyRow.Children.Add(saveProxyBtn);
         proxyRow.Children.Add(_upProxyInput);
-        upBody.Children.Add(MakeField("rclone 下载 / 更新专用代理（例如 http://127.0.0.1:7890，留空则直连）", proxyRow));
+        sharedBody.Children.Add(MakeField("外部工具下载与更新代理（rclone 与 FFmpeg 共用，默认 http://127.0.0.1:7890）", proxyRow));
+        stack.Children.Add(MakeCard("下载代理与更新策略", "所有外部工具均通过此处配置的代理从 GitHub 官方 Release 拉取并托管至 bin 目录", sharedBody));
 
-        stack.Children.Add(MakeCard("rclone.exe 自动托管与更新", "托管在程序目录下的 bin\\rclone.exe，支持后台自动升级", upBody));
+        // Tool Card 1: rclone.exe
+        stack.Children.Add(BuildToolUpdaterCard(
+            "rclone.exe 自动托管与更新",
+            "用于挂载与高速拉流网盘视频，托管路径: bin\\rclone.exe",
+            _upPathDesc, _upCurVer, _upLatestVer, _upStageText, _upProgressTrack, _upProgressFill, _upErrText,
+            _btnCheckUp, _btnRunUp, "立即下载 / 更新 rclone",
+            () => _core.Rclone.CheckOrUpdateAsync(downloadIfNeeded: false),
+            () => _core.Rclone.CheckOrUpdateAsync(downloadIfNeeded: true)
+        ));
+
+        // Tool Card 2: ffmpeg.exe + ffprobe.exe
+        stack.Children.Add(BuildToolUpdaterCard(
+            "ffmpeg.exe + ffprobe.exe 自动托管与更新",
+            "用于 1080p 流畅转码与非原生格式 HLS 硬件加速切片，托管路径: bin\\ffmpeg.exe",
+            _ffPathDesc, _ffCurVer, _ffLatestVer, _ffStageText, _ffProgressTrack, _ffProgressFill, _ffErrText,
+            _btnCheckFf, _btnRunFf, "立即下载 / 更新 FFmpeg",
+            () => _core.Ffmpeg.CheckOrUpdateAsync(downloadIfNeeded: false),
+            () => _core.Ffmpeg.CheckOrUpdateAsync(downloadIfNeeded: true)
+        ));
 
         var sysBody = new GapStackPanel { Spacing = 10 };
         _chkWinAutoStart.Content = "Windows 开机自动启动（登录时静默驻留系统托盘）";
@@ -853,6 +823,82 @@ public sealed class MainWindow : Window
         stack.Children.Add(MakeCard("启动选项", "关闭窗口不会退出服务，请从系统托盘右键退出", sysBody));
 
         return new ScrollViewer { Content = stack, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+    }
+
+    private Border BuildToolUpdaterCard(
+        string title, string subtitle,
+        TextBlock pathDesc, TextBlock curVer, TextBlock latestVer, TextBlock stageText,
+        Grid progressTrack, Border progressFill, TextBlock errText,
+        WpfButton btnCheck, WpfButton btnRun, string runBtnLabel,
+        Func<Task> onCheck, Func<Task> onUpdate)
+    {
+        var body = new GapStackPanel { Spacing = 10 };
+        pathDesc.FontSize = 11.5;
+        pathDesc.TextWrapping = TextWrapping.Wrap;
+        _secondaryTexts.Add(pathDesc);
+        body.Children.Add(pathDesc);
+
+        var verGrid = new Grid();
+        verGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        verGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        verGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var c1 = MakeSubCard();
+        c1.Padding = new Thickness(12, 9, 12, 9);
+        var s1 = new GapStackPanel { Spacing = 2 };
+        var l1 = new TextBlock { Text = "当前已安装版本", FontSize = 11 };
+        _secondaryTexts.Add(l1);
+        curVer.FontSize = 14.5; curVer.FontWeight = FontWeights.Bold;
+        _primaryTexts.Add(curVer);
+        s1.Children.Add(l1); s1.Children.Add(curVer);
+        c1.Child = s1;
+        Grid.SetColumn(c1, 0);
+        verGrid.Children.Add(c1);
+
+        var c2 = MakeSubCard();
+        c2.Padding = new Thickness(12, 9, 12, 9);
+        var s2 = new GapStackPanel { Spacing = 2 };
+        var l2 = new TextBlock { Text = "GitHub 最新版本", FontSize = 11 };
+        _secondaryTexts.Add(l2);
+        latestVer.FontSize = 14.5; latestVer.FontWeight = FontWeights.Bold;
+        _primaryTexts.Add(latestVer);
+        s2.Children.Add(l2); s2.Children.Add(latestVer);
+        c2.Child = s2;
+        Grid.SetColumn(c2, 2);
+        verGrid.Children.Add(c2);
+        body.Children.Add(verGrid);
+
+        stageText.FontSize = 12;
+        _secondaryTexts.Add(stageText);
+        body.Children.Add(stageText);
+
+        progressTrack.Height = 6;
+        var trackBg = new Border { CornerRadius = new CornerRadius(3), Background = new SolidColorBrush(WpfColor.FromArgb(40, 128, 140, 160)) };
+        progressFill.CornerRadius = new CornerRadius(3);
+        progressFill.HorizontalAlignment = WpfHorizontalAlignment.Left;
+        progressFill.Width = 0;
+        progressFill.Background = new SolidColorBrush(WpfColor.FromRgb(0, 120, 212));
+        progressTrack.Children.Add(trackBg);
+        progressTrack.Children.Add(progressFill);
+        body.Children.Add(progressTrack);
+
+        errText.FontSize = 12;
+        errText.Foreground = new SolidColorBrush(WpfColor.FromRgb(220, 50, 75));
+        errText.Visibility = Visibility.Collapsed;
+        errText.TextWrapping = TextWrapping.Wrap;
+        body.Children.Add(errText);
+
+        var btnRow = new GapStackPanel { Orientation = WpfOrientation.Horizontal, Spacing = 8 };
+        btnCheck.Content = "检查最新版本";
+        btnCheck.Click += async (_, _) => await onCheck();
+        btnRun.Content = runBtnLabel;
+        btnRun.Tag = "PrimaryButton";
+        btnRun.Click += async (_, _) => await onUpdate();
+        btnRow.Children.Add(btnCheck);
+        btnRow.Children.Add(btnRun);
+        body.Children.Add(btnRow);
+
+        return MakeCard(title, subtitle, body);
     }
 
     // =========================================================================
@@ -1054,33 +1100,45 @@ public sealed class MainWindow : Window
             }
         }
 
-        // System & Updater UI
+        // System & External Tool Updaters UI (Rclone + FFmpeg)
         var up = _core.Rclone.GetUpdaterStatus();
-        _upPathDesc.Text = string.IsNullOrEmpty(up.InstalledPath)
-            ? $"当前未检测到 rclone.exe（托管路径: {up.ManagedPath}）"
-            : $"当前生效: {up.InstalledPath}";
-        _upCurVer.Text = string.IsNullOrEmpty(up.InstalledVersion) ? "未安装" : up.InstalledVersion;
-        _upLatestVer.Text = string.IsNullOrEmpty(up.LatestVersion) ? "点击检查" : up.LatestVersion;
-        _upStageText.Text = string.IsNullOrEmpty(up.Stage) ? "就绪" : up.Stage;
-        _btnCheckUp.IsEnabled = !up.Busy;
-        _btnRunUp.IsEnabled = !up.Busy;
+        BindUpdaterCard(up, "rclone.exe", _upPathDesc, _upCurVer, _upLatestVer, _upStageText, _upProgressTrack, _upProgressFill, _upErrText, _btnCheckUp, _btnRunUp);
+
+        var ff = _core.Ffmpeg.GetUpdaterStatus();
+        BindUpdaterCard(ff, "ffmpeg.exe", _ffPathDesc, _ffCurVer, _ffLatestVer, _ffStageText, _ffProgressTrack, _ffProgressFill, _ffErrText, _btnCheckFf, _btnRunFf);
+
         _chkRcloneAutoUp.IsChecked = up.AutoUpdate;
         if (!_upProxyInput.IsKeyboardFocused) _upProxyInput.Text = up.UpdateProxy;
+        _chkWinAutoStart.IsChecked = _core.IsAutoStartEnabled();
+    }
 
-        double trackW = _upProgressTrack.ActualWidth > 10 ? _upProgressTrack.ActualWidth : 640;
-        _upProgressFill.Width = trackW * Math.Clamp(up.Progress, 0, 100) / 100.0;
+    private static void BindUpdaterCard(
+        RcloneUpdaterStatus st, string toolName,
+        TextBlock pathDesc, TextBlock curVer, TextBlock latestVer, TextBlock stageText,
+        Grid progressTrack, Border progressFill, TextBlock errText,
+        WpfButton btnCheck, WpfButton btnRun)
+    {
+        pathDesc.Text = string.IsNullOrEmpty(st.InstalledPath)
+            ? $"当前未检测到 {toolName}（托管路径: {st.ManagedPath}）"
+            : $"当前生效: {st.InstalledPath}";
+        curVer.Text = string.IsNullOrEmpty(st.InstalledVersion) ? "未安装" : st.InstalledVersion;
+        latestVer.Text = string.IsNullOrEmpty(st.LatestVersion) ? "点击检查" : st.LatestVersion;
+        stageText.Text = string.IsNullOrEmpty(st.Stage) ? "就绪" : st.Stage;
+        btnCheck.IsEnabled = !st.Busy;
+        btnRun.IsEnabled = !st.Busy;
 
-        if (!string.IsNullOrEmpty(up.LastError))
+        double trackW = progressTrack.ActualWidth > 10 ? progressTrack.ActualWidth : 640;
+        progressFill.Width = trackW * Math.Clamp(st.Progress, 0, 100) / 100.0;
+
+        if (!string.IsNullOrEmpty(st.LastError))
         {
-            _upErrText.Text = "错误: " + up.LastError;
-            _upErrText.Visibility = Visibility.Visible;
+            errText.Text = "错误: " + st.LastError;
+            errText.Visibility = Visibility.Visible;
         }
         else
         {
-            _upErrText.Visibility = Visibility.Collapsed;
+            errText.Visibility = Visibility.Collapsed;
         }
-
-        _chkWinAutoStart.IsChecked = _core.IsAutoStartEnabled();
     }
 
     private void PopulateDetectedConfs()

@@ -84,5 +84,6 @@ public sealed class PersistedState
     [JsonPropertyName("rcloneAutoUpdate")] public bool? RcloneAutoUpdate { get; set; }
     [JsonPropertyName("rcloneUpdateProxy")] public string? RcloneUpdateProxy { get; set; }
     [JsonPropertyName("lastRcloneCheck")] public long LastRcloneCheck { get; set; }
+    [JsonPropertyName("lastFfmpegCheck")] public long LastFfmpegCheck { get; set; }
     [JsonPropertyName("darkTheme")] public bool? DarkTheme { get; set; }
 }

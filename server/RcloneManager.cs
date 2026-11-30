@@ -753,11 +753,10 @@ public sealed class RcloneManager
         {
             try { await Task.Delay(3000, ct); } catch { return; }
 
-            var (ok, _) = CheckDefaultRclone();
             var (autoUp, _, lastCheck) = _core.GetUpdaterSettings();
             var age = DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(lastCheck);
 
-            if (!ok)
+            if (!File.Exists(ManagedRclonePath))
             {
                 await CheckOrUpdateAsync(downloadIfNeeded: true, ct);
             }

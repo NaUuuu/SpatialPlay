@@ -59,6 +59,7 @@ public sealed class ServerCore
     private bool _rcloneAutoUpdate = true;
     private string _rcloneUpdateProxy = "http://127.0.0.1:7890";
     private long _lastRcloneCheck;
+    private long _lastFfmpegCheck;
     private bool _darkTheme;
 
     private List<VideoItem> _localVideos = new();
@@ -66,6 +67,7 @@ public sealed class ServerCore
     private Dictionary<string, VideoItem> _videoById = new();
 
     public RcloneManager Rclone { get; }
+    public FfmpegManager Ffmpeg { get; }
     private WebApplication? _webApp;
     private readonly CancellationTokenSource _cts = new();
 
@@ -79,8 +81,10 @@ public sealed class ServerCore
 
         Rclone = new RcloneManager(this);
         Rclone.StatusChanged += () => StateUpdated?.Invoke();
+        Ffmpeg = new FfmpegManager(this);
+        Ffmpeg.StatusChanged += () => StateUpdated?.Invoke();
 
-        HasFfmpeg = CheckFfmpeg();
+        HasFfmpeg = Ffmpeg.CheckAvailability().Found;
         HasRclone = Rclone.CheckDefaultRclone().Found;
 
         LoadState();
@@ -142,6 +146,7 @@ public sealed class ServerCore
         StartKestrelServer();
         LanDiscovery.Start(ServerPort, AppVersion, _cts.Token);
         Rclone.StartAutoUpdateLoop(_cts.Token);
+        Ffmpeg.StartAutoUpdateLoop(_cts.Token);
 
         _ = Task.Run(async () =>
         {
@@ -222,6 +227,32 @@ public sealed class ServerCore
             _lastRcloneCheck = unixTs;
             SaveStateLocked();
         }
+    }
+
+    public long GetLastFfmpegCheck()
+    {
+        lock (_stateLock) return _lastFfmpegCheck;
+    }
+
+    public void SetLastFfmpegCheck(long unixTs)
+    {
+        lock (_stateLock)
+        {
+            _lastFfmpegCheck = unixTs;
+            SaveStateLocked();
+        }
+    }
+
+    public void RefreshFfmpegAvailability()
+    {
+        lock (_hwLock) _hwEncoder = null;
+        lock (_stateLock)
+        {
+            HasFfmpeg = Ffmpeg.CheckAvailability().Found;
+            _lastFfmpegCheck = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            SaveStateLocked();
+        }
+        StateUpdated?.Invoke();
     }
 
     public void MarkRcloneAvailable()
@@ -421,6 +452,7 @@ public sealed class ServerCore
                 if (saved.RcloneAutoUpdate.HasValue) _rcloneAutoUpdate = saved.RcloneAutoUpdate.Value;
                 if (saved.RcloneUpdateProxy != null) _rcloneUpdateProxy = saved.RcloneUpdateProxy;
                 _lastRcloneCheck = saved.LastRcloneCheck;
+                _lastFfmpegCheck = saved.LastFfmpegCheck;
                 if (saved.DarkTheme.HasValue) _darkTheme = saved.DarkTheme.Value;
 
                 var dirs = new List<string>();
@@ -460,6 +492,7 @@ public sealed class ServerCore
                 RcloneAutoUpdate = _rcloneAutoUpdate,
                 RcloneUpdateProxy = _rcloneUpdateProxy,
                 LastRcloneCheck = _lastRcloneCheck,
+                LastFfmpegCheck = _lastFfmpegCheck,
                 DarkTheme = _darkTheme
             };
             var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
@@ -944,6 +977,12 @@ public sealed class ServerCore
         });
 
         app.MapGet("/api/rclone/updater", () => Results.Json(Rclone.GetUpdaterStatus()));
+        app.MapGet("/api/ffmpeg/updater", () => Results.Json(Ffmpeg.GetUpdaterStatus()));
+        app.MapGet("/api/tools/updater", () => Results.Json(new
+        {
+            rclone = Rclone.GetUpdaterStatus(),
+            ffmpeg = Ffmpeg.GetUpdaterStatus()
+        }));
 
         app.MapGet("/api/stats/speed", () => Results.Json(new { bytesPerSec = Rclone.GetCurrentBytesPerSecond() }));
 
@@ -1023,11 +1062,12 @@ public sealed class ServerCore
         lock (_hwLock)
         {
             if (_hwEncoder != null) return _hwEncoder;
+            var ffExe = Ffmpeg.ResolveFfmpegExe() ?? "ffmpeg";
             foreach (var enc in new[] { "h264_nvenc", "h264_qsv", "h264_amf" })
             {
                 try
                 {
-                    var psi = new ProcessStartInfo("ffmpeg", $"-hide_banner -loglevel error -f lavfi -i color=c=black:s=256x256:d=0.1 -vframes 1 -c:v {enc} -f null -")
+                    var psi = new ProcessStartInfo(ffExe, $"-hide_banner -loglevel error -f lavfi -i color=c=black:s=256x256:d=0.1 -vframes 1 -c:v {enc} -f null -")
                     {
                         UseShellExecute = false,
                         CreateNoWindow = true
@@ -1065,9 +1105,10 @@ public sealed class ServerCore
         var meta = new VideoMeta(60.0, "", "");
         try
         {
+            var probeExe = Ffmpeg.ResolveFfprobeExe() ?? "ffprobe";
             var psi = new ProcessStartInfo
             {
-                FileName = "ffprobe",
+                FileName = probeExe,
                 RedirectStandardOutput = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
@@ -1200,7 +1241,7 @@ public sealed class ServerCore
         }
     }
 
-    private static async Task<byte[]> RunFfmpegSegmentAsync(string inputSpec, double start, double len, string encoder, bool copyVideo, CancellationToken ct)
+    private async Task<byte[]> RunFfmpegSegmentAsync(string inputSpec, double start, double len, string encoder, bool copyVideo, CancellationToken ct)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         var args = new List<string>
@@ -1233,7 +1274,8 @@ public sealed class ServerCore
             args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-maxrate", "5M", "-bufsize", "8M", "-g", "30", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
         }
 
-        var psi = new ProcessStartInfo("ffmpeg")
+        var ffExe = Ffmpeg.ResolveFfmpegExe() ?? "ffmpeg";
+        var psi = new ProcessStartInfo(ffExe)
         {
             RedirectStandardOutput = true,
             UseShellExecute = false,
