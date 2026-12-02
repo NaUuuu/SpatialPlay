@@ -252,7 +252,7 @@ struct RcloneManagerView: View {
                 }
             }
             .padding(14)
-            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+            .sheetCardStyle(cornerRadius: 20, tint: .white.opacity(0.07), borderOpacity: 0.16)
 
             // Section 2: Selected Cloud Directories
             VStack(alignment: .leading, spacing: 10) {
@@ -303,7 +303,7 @@ struct RcloneManagerView: View {
                 }
             }
             .padding(14)
-            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+            .sheetCardStyle(cornerRadius: 20, tint: .white.opacity(0.07), borderOpacity: 0.16)
         }
     }
 

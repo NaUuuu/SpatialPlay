@@ -70,6 +70,20 @@ extension View {
     func liquidGlass(cornerRadius: CGFloat = 999, tint: Color = .white.opacity(0.10), borderOpacity: Double = 0.28) -> some View {
         modifier(LiquidGlassStyle(cornerRadius: cornerRadius, tint: tint, borderOpacity: borderOpacity))
     }
+
+    /// Lightweight translucent card surface for inside Modal Sheets (already sitting over a blurred backdrop),
+    /// eliminating expensive nested offscreen GPU blur passes so tab switches stay locked at 120fps.
+    func sheetCardStyle(cornerRadius: CGFloat = 20, tint: Color = .white.opacity(0.08), borderOpacity: Double = 0.16) -> some View {
+        self
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(tint)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(.white.opacity(borderOpacity), lineWidth: 0.7)
+            )
+    }
 }
 
 struct HeartBurstItem: Identifiable {

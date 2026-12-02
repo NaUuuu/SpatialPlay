@@ -2,6 +2,22 @@ import Foundation
 import SwiftUI
 import Network
 
+/// Isolated high-frequency playback telemetry state (ticks 4x/sec during playback/buffering).
+/// Keeping these properties OUTSIDE `AppStore` prevents 60fps/4Hz full-sheet SwiftUI re-render storms
+/// inside ControlSheet, History, Sources, and Cleanup tabs while video plays behind them!
+@MainActor
+final class PlaybackHUDState: ObservableObject {
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var isBuffering: Bool = false
+    @Published var bufferPercent: Int = 0
+    @Published var cacheSpeedBytesPerSec: Int64 = 0
+    @Published var bufferedDuration: Double = 0
+    @Published var isScrubbing: Bool = false
+    @Published var scrubPreviewTime: Double = 0
+    @Published var scrubDeltaSec: Double = 0
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     // Connection & Adaptive LAN / Remote FRP Routing
@@ -44,22 +60,62 @@ final class AppStore: ObservableObject {
     @Published var cloudScanning: Bool = false
     @Published var cloudReady: Bool = true
 
+    // High-frequency playback HUD state (intentionally NOT @Published on AppStore!)
+    let hud = PlaybackHUDState()
+
     // Playback State (Always muted by default on every app launch)
     @Published var isMuted: Bool = true
     @Published var isPaused: Bool = false
-    @Published var currentTime: Double = 0
-    @Published var duration: Double = 0
-    @Published var isBuffering: Bool = false
-    @Published var bufferPercent: Int = 0
-    @Published var cacheSpeedBytesPerSec: Int64 = 0
-    @Published var bufferedDuration: Double = 0
     @Published var isSpeedBoosting: Bool = false
-    @Published var isScrubbing: Bool = false
-    @Published var scrubPreviewTime: Double = 0
-    @Published var scrubDeltaSec: Double = 0
     @Published var smoothVideoIDs: Set<String> = []
     @Published var feedReloadToken: UUID = UUID()
     @Published var jumpScrollToken: UUID = UUID()
+
+    // Cached Cleanup Snapshots (O(1) reads in UI — recomputed ONLY when video watched/favorite state changes!)
+    @Published private(set) var cleanableWatchedVideos: [VideoItem] = []
+    @Published private(set) var cleanableEntries: [CleanableEntry] = []
+    @Published private(set) var cleanableWatchedBytes: Int64 = 0
+
+    // Non-publishing live progress cache (avoids mutating @Published allVideos/feedVideos every 5s)
+    private var liveProgressCache: [String: Double] = [:]
+
+    // Forwarding accessors to `hud` (read/write without triggering AppStore.objectWillChange!)
+    var currentTime: Double {
+        get { hud.currentTime }
+        set { hud.currentTime = newValue }
+    }
+    var duration: Double {
+        get { hud.duration }
+        set { hud.duration = newValue }
+    }
+    var isBuffering: Bool {
+        get { hud.isBuffering }
+        set { if hud.isBuffering != newValue { hud.isBuffering = newValue } }
+    }
+    var bufferPercent: Int {
+        get { hud.bufferPercent }
+        set { if hud.bufferPercent != newValue { hud.bufferPercent = newValue } }
+    }
+    var cacheSpeedBytesPerSec: Int64 {
+        get { hud.cacheSpeedBytesPerSec }
+        set { if hud.cacheSpeedBytesPerSec != newValue { hud.cacheSpeedBytesPerSec = newValue } }
+    }
+    var bufferedDuration: Double {
+        get { hud.bufferedDuration }
+        set { hud.bufferedDuration = newValue }
+    }
+    var isScrubbing: Bool {
+        get { hud.isScrubbing }
+        set { if hud.isScrubbing != newValue { hud.isScrubbing = newValue } }
+    }
+    var scrubPreviewTime: Double {
+        get { hud.scrubPreviewTime }
+        set { hud.scrubPreviewTime = newValue }
+    }
+    var scrubDeltaSec: Double {
+        get { hud.scrubDeltaSec }
+        set { hud.scrubDeltaSec = newValue }
+    }
 
     // Subtitle State
     @Published var subtitleStyle: SubtitleStyleSettings {
@@ -230,10 +286,9 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// ALL-OR-NOTHING Collection Cleanup Rule:
-    /// Standalone watched (non-favorite) videos + collections ONLY where EVERY SINGLE episode is marked Watched
-    /// AND NO episode is Favorited (and cloud scan is complete for cloud collections).
-    var cleanableWatchedVideos: [VideoItem] {
+    /// Recomputes cached cleanup lists once when video watched/favorite/cloudReady state actually changes.
+    /// Avoids O(N log N) dictionary grouping + sorting on every SwiftUI render pass!
+    func recomputeCleanableCache() {
         var byCol: [String: [VideoItem]] = [:]
         for v in allVideos where v.isCollection {
             byCol[v.safeCollectionId, default: []].append(v)
@@ -247,26 +302,19 @@ final class AppStore: ObservableObject {
             }
         }
 
-        return allVideos.filter { v in
+        let targets = allVideos.filter { v in
             if v.isCollection {
                 return fullyWatchedColIds.contains(v.safeCollectionId)
             }
             return v.watched && !v.favorite
         }
-    }
 
-    var currentVideo: VideoItem? {
-        guard feedVideos.indices.contains(currentIndex) else { return nil }
-        return feedVideos[currentIndex]
-    }
-
-    /// Grouped UI entries for the Cleanup tab (each watched collection shown cleanly as one collection card).
-    var cleanableEntries: [CleanableEntry] {
-        let targets = cleanableWatchedVideos
         var entries: [CleanableEntry] = []
         var colGroups: [String: [VideoItem]] = [:]
+        var totalBytes: Int64 = 0
 
         for v in targets {
+            totalBytes += v.size
             if v.isCollection {
                 colGroups[v.safeCollectionId, default: []].append(v)
             } else {
@@ -286,14 +334,14 @@ final class AppStore: ObservableObject {
 
         for (cid, items) in colGroups {
             guard let first = items.first else { continue }
-            let totalBytes = items.reduce(Int64(0)) { $0 + $1.size }
+            let colBytes = items.reduce(Int64(0)) { $0 + $1.size }
             let kind = first.isSeries ? "剧集合集" : "文件夹合集"
             entries.append(CleanableEntry(
                 id: "col_\(cid)",
                 isCollection: true,
                 title: first.safeCollectionName,
                 subtitle: "\(kind) · 共 \(items.count) 集 · \(first.badgeText)",
-                totalBytes: totalBytes,
+                totalBytes: colBytes,
                 isCloud: first.isCloud,
                 videoCount: items.count,
                 sampleVideoId: first.id,
@@ -301,11 +349,15 @@ final class AppStore: ObservableObject {
             ))
         }
 
-        return entries.sorted { $0.totalBytes > $1.totalBytes }
+        entries.sort { $0.totalBytes > $1.totalBytes }
+        cleanableWatchedVideos = targets
+        cleanableEntries = entries
+        cleanableWatchedBytes = totalBytes
     }
 
-    var cleanableWatchedBytes: Int64 {
-        cleanableWatchedVideos.reduce(0) { $0 + $1.size }
+    var currentVideo: VideoItem? {
+        guard feedVideos.indices.contains(currentIndex) else { return nil }
+        return feedVideos[currentIndex]
     }
 
     func episodesForCurrentCollection() -> [VideoItem] {
@@ -673,27 +725,41 @@ final class AppStore: ObservableObject {
 
     private func syncSilently() async {
         guard isConnected, !serverURL.isEmpty else { return }
+        // Avoid background polling churn while user is actively interacting with the Settings sheet
+        if showControlSheet { return }
         do {
             let resp = try await api.fetchVideos(quick: true)
             let incoming = resp.videos ?? []
-            rootDirs = resp.rootDirs ?? []
-            rcloneConfigs = resp.rcloneConfigs ?? []
-            rcloneSources = resp.rcloneSources ?? []
-            hasFFmpeg = resp.hasFfmpeg ?? false
-            hasRclone = resp.hasRclone ?? false
-            cloudScanning = resp.cloudScanning ?? false
-            cloudReady = resp.cloudReady ?? !cloudScanning
+            let newRoots = resp.rootDirs ?? []
+            let newCfgs = resp.rcloneConfigs ?? []
+            let newSrcs = resp.rcloneSources ?? []
+            let newFf = resp.hasFfmpeg ?? false
+            let newRc = resp.hasRclone ?? false
+            let newScan = resp.cloudScanning ?? false
+            let newReady = resp.cloudReady ?? !newScan
+
+            if rootDirs != newRoots { rootDirs = newRoots }
+            if rcloneConfigs != newCfgs { rcloneConfigs = newCfgs }
+            if rcloneSources != newSrcs { rcloneSources = newSrcs }
+            if hasFFmpeg != newFf { hasFFmpeg = newFf }
+            if hasRclone != newRc { hasRclone = newRc }
+            if cloudScanning != newScan { cloudScanning = newScan }
+            let readyChanged = (cloudReady != newReady)
+            if readyChanged { cloudReady = newReady }
 
             let oldIDs = Set(allVideos.map(\.id))
             let changed = incoming.count != allVideos.count || incoming.contains(where: { !oldIDs.contains($0.id) })
-            if let cp = resp.collectionProgress {
+            if let cp = resp.collectionProgress, cp != collectionProgress {
                 collectionProgress = cp
             }
             if changed {
                 allVideos = incoming
+                recomputeCleanableCache()
                 if feedVideos.isEmpty && !incoming.isEmpty {
                     rebuildFeed(resetIndex: true)
                 }
+            } else if readyChanged {
+                recomputeCleanableCache()
             }
         } catch {}
     }
@@ -708,6 +774,7 @@ final class AppStore: ObservableObject {
         hasRclone = resp.hasRclone ?? false
         cloudScanning = resp.cloudScanning ?? false
         cloudReady = resp.cloudReady ?? !cloudScanning
+        recomputeCleanableCache()
         rebuildFeed(resetIndex: resetFeed)
     }
 
@@ -792,7 +859,7 @@ final class AppStore: ObservableObject {
         let dur = video.duration
         if dur > 0 && dur < 60.0 { return 0 }
 
-        var pos = video.progress ?? 0
+        var pos = liveProgressCache[video.id] ?? (video.progress ?? 0)
         if pos < 5.0, video.isCollection,
            let cp = collectionProgress[video.safeCollectionId],
            cp.videoId == video.id {
@@ -826,10 +893,13 @@ final class AppStore: ObservableObject {
     }
 
     func handlePlaybackTimeUpdate(position: Double, duration dur: Double) {
-        currentTime = position
+        hud.currentTime = position
         if dur > 0 {
-            self.duration = dur
-            if feedVideos.indices.contains(currentIndex) {
+            if abs(hud.duration - dur) > 0.5 {
+                hud.duration = dur
+            }
+            // Only write duration back to @Published feedVideos ONCE when it was previously unknown (0)
+            if feedVideos.indices.contains(currentIndex), feedVideos[currentIndex].duration <= 0 {
                 feedVideos[currentIndex].duration = dur
             }
         }
@@ -884,14 +954,18 @@ final class AppStore: ObservableObject {
         lastProgressUploadAt = Date()
 
         let rounded = (position * 10.0).rounded() / 10.0
-        if let idx = allVideos.firstIndex(where: { $0.id == video.id }) { allVideos[idx].progress = rounded }
-        if let idx = feedVideos.firstIndex(where: { $0.id == video.id }) { feedVideos[idx].progress = rounded }
-        if video.isCollection {
-            collectionProgress[video.safeCollectionId] = CollectionProgressEntry(
-                videoId: video.id,
-                position: rounded,
-                updatedAt: Int64(Date().timeIntervalSince1970)
-            )
+        // Store in non-publishing live cache so mid-playback ticks NEVER trigger full-sheet SwiftUI redraws!
+        liveProgressCache[video.id] = rounded
+        if forceFlush {
+            if let idx = allVideos.firstIndex(where: { $0.id == video.id }) { allVideos[idx].progress = rounded }
+            if let idx = feedVideos.firstIndex(where: { $0.id == video.id }) { feedVideos[idx].progress = rounded }
+            if video.isCollection {
+                collectionProgress[video.safeCollectionId] = CollectionProgressEntry(
+                    videoId: video.id,
+                    position: rounded,
+                    updatedAt: Int64(Date().timeIntervalSince1970)
+                )
+            }
         }
         Task {
             try? await api.saveProgress(id: video.id, position: rounded, duration: dur, watchSeconds: watchedSec, clear: false)
@@ -1007,6 +1081,7 @@ final class AppStore: ObservableObject {
             }
         }
 
+        recomputeCleanableCache()
         Task {
             _ = try? await api.markWatched(id: id, watched: watched, applyCollection: applyCollection)
         }
@@ -1050,6 +1125,7 @@ final class AppStore: ObservableObject {
             showToast(target ? "已收藏保护" : "已取消收藏")
         }
 
+        recomputeCleanableCache()
         Task {
             _ = try? await api.markFavorite(id: v.id, favorite: target)
         }
@@ -1120,12 +1196,14 @@ final class AppStore: ObservableObject {
             feedVideos.removeAll { deletedSet.contains($0.id) }
             for did in deletedSet {
                 subtitleDelays.removeValue(forKey: did)
+                liveProgressCache.removeValue(forKey: did)
             }
             if v.isCollection {
                 collectionProgress.removeValue(forKey: v.safeCollectionId)
                 subtitleDelays.removeValue(forKey: "col:\(v.safeCollectionId)")
             }
             UserDefaults.standard.set(subtitleDelays, forKey: "sp_subDelays")
+            recomputeCleanableCache()
             if currentIndex >= feedVideos.count {
                 currentIndex = max(0, feedVideos.count - 1)
             }

@@ -1,11 +1,76 @@
 import SwiftUI
+import UIKit
+
+/// Fast in-memory LRU cache for extracted video frame thumbnails so switching back to History is 0ms instant!
+private final class ThumbnailImageCache {
+    static let shared = ThumbnailImageCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 160
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
+
+    func image(for url: URL) -> UIImage? {
+        cache.object(forKey: url.absoluteString as NSString)
+    }
+
+    func set(_ img: UIImage, for url: URL) {
+        let cost = Int(img.size.width * img.size.height * img.scale * 4)
+        cache.setObject(img, forKey: url.absoluteString as NSString, cost: cost)
+    }
+}
+
+private struct CachedThumbView: View {
+    let url: URL?
+    let isCollection: Bool
+    @State private var loadedImage: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let img = loadedImage ?? (url.flatMap { ThumbnailImageCache.shared.image(for: $0) }) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.12), Color.white.opacity(0.04)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: isCollection ? "square.stack.fill" : "film")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.35))
+                }
+            }
+        }
+        .task(id: url?.absoluteString ?? "") {
+            guard let url else { return }
+            if let cached = ThumbnailImageCache.shared.image(for: url) {
+                loadedImage = cached
+                return
+            }
+            var req = URLRequest(url: url)
+            req.cachePolicy = .returnCacheDataElseLoad
+            req.timeoutInterval = 18
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let img = UIImage(data: data) {
+                ThumbnailImageCache.shared.set(img, for: url)
+                loadedImage = img
+            }
+        }
+    }
+}
 
 struct HistoryTabView: View {
     @EnvironmentObject var store: AppStore
     @State private var confirmClearAll: Bool = false
+    @State private var lastAutoRefreshAt: Date = .distantPast
 
     var body: some View {
-        VStack(spacing: 12) {
+        LazyVStack(spacing: 10) {
             // Header Card
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -17,7 +82,10 @@ struct HistoryTabView: View {
                 }
                 Spacer()
                 Button {
-                    Task { await store.refreshHistory() }
+                    Task {
+                        lastAutoRefreshAt = Date()
+                        await store.refreshHistory()
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 13, weight: .semibold))
@@ -37,7 +105,7 @@ struct HistoryTabView: View {
                 }
             }
             .padding(12)
-            .liquidGlass(cornerRadius: 18, tint: .white.opacity(0.06), borderOpacity: 0.16)
+            .sheetCardStyle(cornerRadius: 18, tint: .white.opacity(0.07), borderOpacity: 0.16)
 
             if store.isLoadingHistory && store.historyItems.isEmpty {
                 ProgressView("加载历史记录...")
@@ -59,15 +127,16 @@ struct HistoryTabView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 32)
             } else {
-                LazyVStack(spacing: 10) {
-                    ForEach(store.historyItems) { entry in
-                        historyRow(entry)
-                    }
+                ForEach(store.historyItems) { entry in
+                    historyRow(entry)
                 }
             }
         }
-        .onAppear {
-            Task { await store.refreshHistory() }
+        .task {
+            if store.historyItems.isEmpty || Date().timeIntervalSince(lastAutoRefreshAt) > 4.0 {
+                lastAutoRefreshAt = Date()
+                await store.refreshHistory()
+            }
         }
         .alert("确认清空全部播放历史？", isPresented: $confirmClearAll) {
             Button("取消", role: .cancel) {}
@@ -84,24 +153,14 @@ struct HistoryTabView: View {
             store.playFromHistory(entry)
         } label: {
             HStack(spacing: 11) {
-                // Extracted Video Frame Thumbnail (16:10) with Progress Bar Overlay
                 ZStack(alignment: .bottomLeading) {
-                    if let url = store.api.thumbURL(for: entry.videoId) {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            default:
-                                placeholderThumb(entry)
-                            }
-                        }
-                    } else {
-                        placeholderThumb(entry)
-                    }
+                    CachedThumbView(
+                        url: store.api.thumbURL(for: entry.videoId),
+                        isCollection: entry.isCollection
+                    )
+                    .frame(width: 112, height: 68)
+                    .clipped()
 
-                    // Bottom dark gradient + progress bar + timestamp
                     LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
                         .frame(height: 24)
 
@@ -121,22 +180,20 @@ struct HistoryTabView: View {
                         }
 
                         if entry.progressRatio > 0.01 {
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Rectangle().fill(.white.opacity(0.28))
+                            Rectangle()
+                                .fill(.white.opacity(0.28))
+                                .frame(width: 112, height: 3)
+                                .overlay(alignment: .leading) {
                                     Rectangle()
                                         .fill(Color.cyan)
-                                        .frame(width: geo.size.width * entry.progressRatio)
+                                        .frame(width: 112 * entry.progressRatio, height: 3)
                                 }
-                            }
-                            .frame(height: 3)
                         }
                     }
 
-                    // Top-left collection badge or deleted veil
-                    VStack {
-                        HStack {
-                            if entry.isCollection {
+                    if entry.isCollection {
+                        VStack {
+                            HStack {
                                 HStack(spacing: 3) {
                                     Image(systemName: entry.isSeries ? "tv.fill" : "square.stack.fill")
                                         .font(.system(size: 8, weight: .bold))
@@ -148,10 +205,10 @@ struct HistoryTabView: View {
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(Color.cyan.opacity(0.78)))
                                 .padding(4)
+                                Spacer()
                             }
                             Spacer()
                         }
-                        Spacer()
                     }
                 }
                 .frame(width: 112, height: 68)
@@ -162,7 +219,6 @@ struct HistoryTabView: View {
                 )
                 .opacity(entry.isDeleted ? 0.45 : 1.0)
 
-                // Metadata Column
                 VStack(alignment: .leading, spacing: 4) {
                     Text(entry.displayTitle)
                         .font(.system(size: 13, weight: .bold))
@@ -208,29 +264,9 @@ struct HistoryTabView: View {
                 }
             }
             .padding(9)
-            .background(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(Color.white.opacity(entry.isDeleted ? 0.03 : 0.06))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .strokeBorder(Color.white.opacity(entry.isDeleted ? 0.06 : 0.12), lineWidth: 0.7)
-                    )
-            )
+            .sheetCardStyle(cornerRadius: 15, tint: .white.opacity(entry.isDeleted ? 0.03 : 0.07), borderOpacity: entry.isDeleted ? 0.06 : 0.12)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    private func placeholderThumb(_ entry: HistoryEntry) -> some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color.white.opacity(0.12), Color.white.opacity(0.04)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            Image(systemName: entry.isCollection ? "square.stack.fill" : "film")
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(.white.opacity(0.35))
-        }
     }
 }

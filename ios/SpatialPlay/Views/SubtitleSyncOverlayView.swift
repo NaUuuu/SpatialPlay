@@ -6,6 +6,7 @@ import SwiftUI
 /// 3. 精密滚轮 (Haptic Jog-Wheel): Tactile ruler with 50ms haptic ticks labeled in plain Chinese ("← 字幕提前 | 字幕推迟 →")!
 struct SubtitleSyncOverlayView: View {
     @EnvironmentObject var store: AppStore
+    @ObservedObject var hud: PlaybackHUDState
 
     enum SyncTab: String, CaseIterable, Identifiable {
         case tapSync = "听声踩点"
@@ -281,10 +282,10 @@ struct SubtitleSyncOverlayView: View {
                     LazyVStack(spacing: 6) {
                         ForEach(nearby) { cue in
                             let displayedStart = cue.start + store.currentSubtitleDelay
-                            let isCurrent = abs(displayedStart - store.currentTime) < 1.8
+                            let isCurrent = abs(displayedStart - hud.currentTime) < 1.8
                             Button {
                                 // Align this exact line's start time to the current video playback moment!
-                                let newDelay = store.currentTime - cue.start
+                                let newDelay = hud.currentTime - cue.start
                                 store.setCurrentSubtitleDelay(newDelay, persistToCollection: applyToCollection)
                                 Haptics.success()
                                 store.showToast("已对齐到「\(String(cue.text.prefix(12)))」(\(formatSubDelay(newDelay)))")
@@ -331,7 +332,7 @@ struct SubtitleSyncOverlayView: View {
         let cues = store.parsedExternalCues
         guard !cues.isEmpty else { return [] }
         // Search around raw subtitle timeline position corresponding to current playback time
-        let approxRawTime = store.currentTime - store.currentSubtitleDelay
+        let approxRawTime = hud.currentTime - store.currentSubtitleDelay
         var bestIdx = 0
         var bestDist = Double.greatestFiniteMagnitude
         for (i, c) in cues.enumerated() {

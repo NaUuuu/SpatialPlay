@@ -8,18 +8,37 @@ struct ControlSheetView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                Picker("面板", selection: $store.activeSheetTab) {
+            VStack(spacing: 10) {
+                // Ultra-responsive custom segmented bar (instant zero-lag tab switch)
+                HStack(spacing: 4) {
                     ForEach(SheetTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        let selected = (store.activeSheetTab == tab)
+                        Button {
+                            guard store.activeSheetTab != tab else { return }
+                            Haptics.selection()
+                            store.activeSheetTab = tab
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.system(size: 13, weight: selected ? .bold : .semibold))
+                                .foregroundStyle(selected ? .white : .white.opacity(0.65))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(selected ? Color.white.opacity(0.22) : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
+                .padding(3)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white.opacity(0.08)))
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
                 ScrollView {
-                    VStack(spacing: 14) {
+                    LazyVStack(spacing: 14) {
                         switch store.activeSheetTab {
                         case .controls:
                             controlsTab
@@ -252,7 +271,7 @@ struct ControlSheetView: View {
                 }
             }
             .padding(13)
-            .liquidGlass(cornerRadius: 20, tint: store.activeRoute == .remote ? .orange.opacity(0.12) : .white.opacity(0.06), borderOpacity: 0.22)
+            .sheetCardStyle(cornerRadius: 20, tint: store.activeRoute == .remote ? .orange.opacity(0.14) : .white.opacity(0.08), borderOpacity: 0.22)
 
             VStack(spacing: 0) {
                 prefRow(title: "查看已看列表", subtitle: "单独浏览历史已看视频") {
@@ -309,7 +328,7 @@ struct ControlSheetView: View {
                 }
             }
             .padding(.horizontal, 14)
-            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+            .sheetCardStyle(cornerRadius: 20, tint: .white.opacity(0.07), borderOpacity: 0.16)
         }
     }
 
@@ -331,12 +350,12 @@ struct ControlSheetView: View {
             .foregroundStyle(destructive ? Color(red: 1.0, green: 0.45, blue: 0.55) : .white)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 15)
-            .liquidGlass(
+            .sheetCardStyle(
                 cornerRadius: 18,
                 tint: destructive
                     ? Color.red.opacity(0.18)
-                    : (active ? Color.cyan.opacity(0.28) : Color.white.opacity(0.08)),
-                borderOpacity: active ? 0.48 : 0.18
+                    : (active ? Color.cyan.opacity(0.26) : Color.white.opacity(0.09)),
+                borderOpacity: active ? 0.45 : 0.16
             )
         }
         .buttonStyle(.plain)
@@ -427,18 +446,18 @@ struct ControlSheetView: View {
                 }
             }
             .padding(14)
-            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+            .sheetCardStyle(cornerRadius: 20, tint: .white.opacity(0.07), borderOpacity: 0.16)
         }
     }
 
-    // MARK: - Tab 3: Cleanup Watched (Top-Placed Delete CTA + Collection Grouping)
+    // MARK: - Tab 3: Cleanup Watched (Top-Placed Delete CTA + Lazy List for 120fps)
 
     private var cleanupTab: some View {
         let cleanable = store.cleanableWatchedVideos
         let entries = store.cleanableEntries
         let totalMB = Double(store.cleanableWatchedBytes) / 1_048_576.0
 
-        return VStack(spacing: 14) {
+        return LazyVStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
@@ -471,45 +490,45 @@ struct ControlSheetView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(Color(red: 1.0, green: 0.22, blue: 0.37))
                 .disabled(cleanable.isEmpty)
-
-                if entries.isEmpty {
-                    Text("所有未收藏的已看视频已清理完毕")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 16)
-                } else {
-                    ForEach(entries) { entry in
-                        HStack(spacing: 10) {
-                            Image(systemName: entry.isCollection ? "square.stack.fill" : (entry.isCloud ? "icloud.fill" : "folder.fill"))
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(entry.isCollection ? .cyan : (entry.isCloud ? .blue : .white.opacity(0.75)))
-                                .frame(width: 24)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.title)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                                Text("\(entry.subtitle) · \(entry.formattedSize)")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button("保留") {
-                                Haptics.light()
-                                store.markWatched(id: entry.sampleVideoId, watched: false, applyCollection: entry.isCollection)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                        .padding(9)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06)))
-                    }
-                }
             }
             .padding(14)
-            .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)
+            .sheetCardStyle(cornerRadius: 20, tint: .white.opacity(0.07), borderOpacity: 0.16)
+
+            if entries.isEmpty {
+                Text("所有未收藏的已看视频已清理完毕")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+            } else {
+                ForEach(entries) { entry in
+                    HStack(spacing: 10) {
+                        Image(systemName: entry.isCollection ? "square.stack.fill" : (entry.isCloud ? "icloud.fill" : "folder.fill"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(entry.isCollection ? .cyan : (entry.isCloud ? .blue : .white.opacity(0.75)))
+                            .frame(width: 24)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.title)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                            Text("\(entry.subtitle) · \(entry.formattedSize)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button("保留") {
+                            Haptics.light()
+                            store.markWatched(id: entry.sampleVideoId, watched: false, applyCollection: entry.isCollection)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(10)
+                    .sheetCardStyle(cornerRadius: 14, tint: .white.opacity(0.07), borderOpacity: 0.12)
+                }
+            }
         }
     }
 }

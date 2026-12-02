@@ -109,6 +109,9 @@ private final class MPVCore: @unchecked Sendable {
     private var bufferPercent: Int = 0
     private var cacheSpeedBps: Int64 = 0
     private var bufferedDurationSec: Double = 0
+    private var lastTimeEmitMonotonic: CFTimeInterval = 0
+    private var lastBufEmitMonotonic: CFTimeInterval = 0
+    private var lastEmittedBufferingFlag: Bool = false
 
     // Subtitle state preserved across orientation reinit
     private var externalSubtitles: [(url: String, label: String)] = []
@@ -537,8 +540,15 @@ private final class MPVCore: @unchecked Sendable {
         }, ctx)
     }
 
-    private func emitBufferingUpdate() {
+    private func emitBufferingUpdate(force: Bool = false) {
         guard self.active else { return }
+        let now = CACurrentMediaTime()
+        let stateFlipped = (self.isBufferingState != self.lastEmittedBufferingFlag)
+        if !force && !stateFlipped && (now - self.lastBufEmitMonotonic) < 0.33 {
+            return
+        }
+        self.lastBufEmitMonotonic = now
+        self.lastEmittedBufferingFlag = self.isBufferingState
         let buf = self.isBufferingState
         let pct = self.bufferPercent
         let spd = self.cacheSpeedBps
@@ -592,13 +602,17 @@ private final class MPVCore: @unchecked Sendable {
                             self.cachedPosition = val
                             if self.isBufferingState && val > 0 {
                                 self.isBufferingState = false
-                                self.emitBufferingUpdate()
+                                self.emitBufferingUpdate(force: true)
                             }
                             if self.active {
-                                let pos = self.cachedPosition
-                                let dur = self.cachedDuration
-                                let cb = self.onTimeUpdate
-                                DispatchQueue.main.async { cb?(pos, dur) }
+                                let now = CACurrentMediaTime()
+                                if (now - self.lastTimeEmitMonotonic) >= 0.25 {
+                                    self.lastTimeEmitMonotonic = now
+                                    let pos = self.cachedPosition
+                                    let dur = self.cachedDuration
+                                    let cb = self.onTimeUpdate
+                                    DispatchQueue.main.async { cb?(pos, dur) }
+                                }
                             }
                         } else if event.reply_userdata == 2 {
                             self.cachedDuration = val

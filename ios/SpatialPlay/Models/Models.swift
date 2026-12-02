@@ -444,6 +444,12 @@ enum SheetTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private let spRelativeDateFormatter: DateFormatter = {
+    let fmt = DateFormatter()
+    fmt.dateFormat = "MM-dd HH:mm"
+    return fmt
+}()
+
 func formatRelativeTime(_ unixTs: Int64) -> String {
     guard unixTs > 0 else { return "" }
     let delta = Int(Date().timeIntervalSince1970) - Int(unixTs)
@@ -452,9 +458,7 @@ func formatRelativeTime(_ unixTs: Int64) -> String {
     if delta < 86400 { return "\(delta / 3600)小时前" }
     if delta < 172800 { return "昨天" }
     let d = Date(timeIntervalSince1970: TimeInterval(unixTs))
-    let fmt = DateFormatter()
-    fmt.dateFormat = "MM-dd HH:mm"
-    return fmt.string(from: d)
+    return spRelativeDateFormatter.string(from: d)
 }
 
 func formatSeconds(_ seconds: Double) -> String {

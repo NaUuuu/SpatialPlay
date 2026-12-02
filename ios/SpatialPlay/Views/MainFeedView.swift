@@ -51,45 +51,18 @@ struct MainFeedView: View {
                     HeartBurstView(point: burst.point)
                 }
 
-                // Center Pause Glyph OR Live Loading Progress + Network Speed Capsule
-                if store.isBuffering && !store.isScrubbing && !store.feedVideos.isEmpty {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(0.95)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(store.bufferPercent > 0 && store.bufferPercent < 100
-                                 ? "加载中 \(store.bufferPercent)%"
-                                 : "缓冲加载中...")
-                                .font(.system(size: 13, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(.white)
-                            Text(formatTransferSpeed(store.cacheSpeedBytesPerSec))
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(.cyan.opacity(0.95))
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 11)
-                    .liquidGlass(cornerRadius: 999, tint: .black.opacity(0.32), borderOpacity: 0.28)
-                    .allowsHitTesting(false)
-                    .transition(.scale(scale: 0.9).combined(with: .opacity))
-                } else if store.isPaused && !store.feedVideos.isEmpty {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .frame(width: 72, height: 72)
-                        .liquidGlass(cornerRadius: 36, tint: .white.opacity(0.14))
-                        .allowsHitTesting(false)
-                        .transition(.scale(scale: 0.82).combined(with: .opacity))
-                }
+                // Center Pause Glyph OR Live Loading Progress + Network Speed Capsule (isolated observer)
+                PlaybackCenterOverlayView(
+                    hud: store.hud,
+                    isPaused: store.isPaused,
+                    hasVideos: !store.feedVideos.isEmpty
+                )
 
                 // Minimalist Main HUD (Generous hit targets so taps NEVER fall through to video)
                 if store.showSubtitleSyncOverlay {
                     VStack {
                         Spacer()
-                        SubtitleSyncOverlayView()
+                        SubtitleSyncOverlayView(hud: store.hud)
                             .environmentObject(store)
                             .padding(.horizontal, isLandscapeLayout ? 48 : 14)
                             .padding(.bottom, isLandscapeLayout ? 10 : 18)
@@ -117,9 +90,15 @@ struct MainFeedView: View {
                         .padding(.horizontal, isLandscapeLayout ? 22 : 14)
                         .padding(.bottom, isLandscapeLayout ? 10 : 16)
 
-                        hairlineScrubber
-                            .padding(.horizontal, isLandscapeLayout ? 22 : 14)
-                            .padding(.bottom, isLandscapeLayout ? 4 : 6)
+                        HairlineScrubberView(
+                            hud: store.hud,
+                            isCloud: store.currentVideo?.isCloud ?? false,
+                            onSeek: { target, exact in
+                                store.onRequestSeek?(target, exact)
+                            }
+                        )
+                        .padding(.horizontal, isLandscapeLayout ? 22 : 14)
+                        .padding(.bottom, isLandscapeLayout ? 4 : 6)
                     }
                     .transition(.opacity)
                 } else if store.isCleanMode {
@@ -180,18 +159,7 @@ struct MainFeedView: View {
 
                     Spacer()
 
-                    if store.isScrubbing {
-                        let sign = store.scrubDeltaSec >= 0 ? "+" : ""
-                        Text("\(formatSeconds(store.scrubPreviewTime)) / \(formatSeconds(store.duration))  (\(sign)\(Int(store.scrubDeltaSec))s)")
-                            .font(.system(size: 17, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.16))
-                            .padding(.bottom, isLandscapeLayout ? 60 : 92)
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
-                    }
+                    ScrubBubbleOverlayView(hud: store.hud, isLandscapeLayout: isLandscapeLayout)
                 }
                 .allowsHitTesting(false)
             }
@@ -506,78 +474,6 @@ struct MainFeedView: View {
         .frame(maxWidth: .infinity, alignment: alignment == .leading ? .leading : .trailing)
     }
 
-    // MARK: - Hairline Interactive Scrubber (Minimum distance 8pt so taps on side rail never collide)
-
-    private var hairlineScrubber: some View {
-        GeometryReader { geo in
-            let progress = store.duration > 0 ? min(1, max(0, store.currentTime / store.duration)) : 0
-            let bufferedRatio = store.duration > 0
-                ? min(1, max(progress, (store.currentTime + store.bufferedDuration) / store.duration))
-                : 0
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(.white.opacity(0.22))
-                    .frame(height: store.isScrubbing ? 6 : 3)
-
-                // Buffered cache ahead indicator
-                if bufferedRatio > progress {
-                    Capsule()
-                        .fill(.white.opacity(0.42))
-                        .frame(width: max(0, geo.size.width * bufferedRatio), height: store.isScrubbing ? 6 : 3)
-                }
-
-                Capsule()
-                    .fill(.white.opacity(0.96))
-                    .frame(width: max(0, geo.size.width * progress), height: store.isScrubbing ? 6 : 3)
-
-                if store.isScrubbing {
-                    Circle()
-                        .fill(.white)
-                        .frame(width: 14, height: 14)
-                        .shadow(color: .white.opacity(0.8), radius: 6)
-                        .offset(x: max(0, min(geo.size.width - 14, geo.size.width * progress - 7)))
-                }
-            }
-            .frame(maxHeight: .infinity)
-            .background(Color.black.opacity(0.001))
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { value in
-                        guard store.duration > 0 else { return }
-                        if !store.isScrubbing {
-                            store.isScrubbing = true
-                            Haptics.light()
-                        }
-                        let ratio = min(1, max(0, value.location.x / max(1, geo.size.width)))
-                        let target = ratio * store.duration
-                        store.scrubDeltaSec = target - store.currentTime
-                        store.scrubPreviewTime = target
-                        store.currentTime = target
-                        // For cloud videos, defer seek until finger release so we don't flood cloud Range connections!
-                        if !(store.currentVideo?.isCloud ?? false) {
-                            store.onRequestSeek?(target, false)
-                        }
-                    }
-                    .onEnded { value in
-                        guard store.duration > 0 else { return }
-                        let ratio = min(1, max(0, value.location.x / max(1, geo.size.width)))
-                        let target = ratio * store.duration
-                        store.currentTime = target
-                        let isCloud = store.currentVideo?.isCloud ?? false
-                        if isCloud {
-                            store.isBuffering = true
-                            store.bufferPercent = 0
-                        }
-                        store.onRequestSeek?(target, !isCloud)
-                        store.isScrubbing = false
-                        Haptics.light()
-                    }
-            )
-        }
-        .frame(height: 18)
-    }
-
     // MARK: - Empty State
 
     private var emptyStateView: some View {
@@ -653,5 +549,141 @@ struct MainFeedView: View {
                 landscapeHUDVisible = false
             }
         }
+    }
+}
+
+// MARK: - Isolated High-Frequency HUD Micro-Views (Only these redraw on time/buffer ticks!)
+
+private struct PlaybackCenterOverlayView: View {
+    @ObservedObject var hud: PlaybackHUDState
+    let isPaused: Bool
+    let hasVideos: Bool
+
+    var body: some View {
+        if hud.isBuffering && !hud.isScrubbing && hasVideos {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(0.95)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(hud.bufferPercent > 0 && hud.bufferPercent < 100
+                         ? "加载中 \(hud.bufferPercent)%"
+                         : "缓冲加载中...")
+                        .font(.system(size: 13, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                    Text(formatTransferSpeed(hud.cacheSpeedBytesPerSec))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.cyan.opacity(0.95))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .liquidGlass(cornerRadius: 999, tint: .black.opacity(0.32), borderOpacity: 0.28)
+            .allowsHitTesting(false)
+            .transition(.scale(scale: 0.9).combined(with: .opacity))
+        } else if isPaused && hasVideos {
+            Image(systemName: "play.fill")
+                .font(.system(size: 32, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(width: 72, height: 72)
+                .liquidGlass(cornerRadius: 36, tint: .white.opacity(0.14))
+                .allowsHitTesting(false)
+                .transition(.scale(scale: 0.82).combined(with: .opacity))
+        }
+    }
+}
+
+private struct ScrubBubbleOverlayView: View {
+    @ObservedObject var hud: PlaybackHUDState
+    let isLandscapeLayout: Bool
+
+    var body: some View {
+        if hud.isScrubbing {
+            let sign = hud.scrubDeltaSec >= 0 ? "+" : ""
+            Text("\(formatSeconds(hud.scrubPreviewTime)) / \(formatSeconds(hud.duration))  (\(sign)\(Int(hud.scrubDeltaSec))s)")
+                .font(.system(size: 17, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.16))
+                .padding(.bottom, isLandscapeLayout ? 60 : 92)
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+        }
+    }
+}
+
+private struct HairlineScrubberView: View {
+    @ObservedObject var hud: PlaybackHUDState
+    let isCloud: Bool
+    let onSeek: (Double, Bool) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let progress = hud.duration > 0 ? min(1, max(0, hud.currentTime / hud.duration)) : 0
+            let bufferedRatio = hud.duration > 0
+                ? min(1, max(progress, (hud.currentTime + hud.bufferedDuration) / hud.duration))
+                : 0
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(0.22))
+                    .frame(height: hud.isScrubbing ? 6 : 3)
+
+                if bufferedRatio > progress {
+                    Capsule()
+                        .fill(.white.opacity(0.42))
+                        .frame(width: max(0, geo.size.width * bufferedRatio), height: hud.isScrubbing ? 6 : 3)
+                }
+
+                Capsule()
+                    .fill(.white.opacity(0.96))
+                    .frame(width: max(0, geo.size.width * progress), height: hud.isScrubbing ? 6 : 3)
+
+                if hud.isScrubbing {
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 14, height: 14)
+                        .shadow(color: .white.opacity(0.8), radius: 6)
+                        .offset(x: max(0, min(geo.size.width - 14, geo.size.width * progress - 7)))
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .background(Color.black.opacity(0.001))
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { value in
+                        guard hud.duration > 0 else { return }
+                        if !hud.isScrubbing {
+                            hud.isScrubbing = true
+                            Haptics.light()
+                        }
+                        let ratio = min(1, max(0, value.location.x / max(1, geo.size.width)))
+                        let target = ratio * hud.duration
+                        hud.scrubDeltaSec = target - hud.currentTime
+                        hud.scrubPreviewTime = target
+                        hud.currentTime = target
+                        if !isCloud {
+                            onSeek(target, false)
+                        }
+                    }
+                    .onEnded { value in
+                        guard hud.duration > 0 else { return }
+                        let ratio = min(1, max(0, value.location.x / max(1, geo.size.width)))
+                        let target = ratio * hud.duration
+                        hud.currentTime = target
+                        if isCloud {
+                            hud.isBuffering = true
+                            hud.bufferPercent = 0
+                        }
+                        onSeek(target, !isCloud)
+                        hud.isScrubbing = false
+                        Haptics.light()
+                    }
+            )
+        }
+        .frame(height: 18)
     }
 }
