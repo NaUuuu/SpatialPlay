@@ -3,6 +3,7 @@ TikTokLAN.exe
 rsrc.syso
 watched_state.json
 rclone_cache/
+thumbs/
 webview_data/
 bin/
 server/bin/

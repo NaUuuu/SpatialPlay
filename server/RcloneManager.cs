@@ -42,6 +42,7 @@ public sealed class RcloneManager
 
     private List<VideoItem> _cloudVideos = new();
     private bool _scanning;
+    private bool _hasSuccessfulScan;
     private string _lastScanError = "";
 
     private bool _updaterBusy;
@@ -101,6 +102,9 @@ public sealed class RcloneManager
     }
 
     public string ManagedRclonePath => System.IO.Path.Combine(_core.ExeDir, "bin", "rclone.exe");
+
+    public bool IsScanning { get { lock (_scanLock) return _scanning; } }
+    public bool HasSuccessfulScan { get { lock (_scanLock) return _hasSuccessfulScan; } }
 
     public (bool Scanning, string LastError, int CloudCount, List<VideoItem> Snapshot) GetCloudSnapshot()
     {
@@ -386,9 +390,9 @@ public sealed class RcloneManager
                     Id = id,
                     Name = it.Name,
                     RelPath = relPath,
-                    Folder = folderLabel,
+                    Folder = folderLabel ?? "",
                     SourceType = "rclone",
-                    SourceLabel = sourceLabel,
+                    SourceLabel = sourceLabel ?? "",
                     RcloneCfgId = cfg.Id,
                     RcloneRemote = src.Remote,
                     RclonePath = fullRemotePath,
@@ -430,8 +434,11 @@ public sealed class RcloneManager
 
         lock (_scanLock)
         {
-            _cloudVideos = collected;
+            if (string.IsNullOrEmpty(firstErr) || collected.Count > 0 || srcs.All(s => !s.Enabled))
+                _cloudVideos = collected;
             _lastScanError = firstErr;
+            if (string.IsNullOrEmpty(firstErr))
+                _hasSuccessfulScan = true;
             _scanning = false;
         }
 

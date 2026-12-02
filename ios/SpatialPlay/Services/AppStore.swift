@@ -1,23 +1,40 @@
 import Foundation
 import SwiftUI
+import Network
 
 @MainActor
 final class AppStore: ObservableObject {
-    // Connection
+    // Connection & Adaptive LAN / Remote FRP Routing
     @Published var serverURL: String {
         didSet {
             UserDefaults.standard.set(serverURL, forKey: "sp_serverURL")
             api.baseURL = APIClient.normalize(serverURL)
         }
     }
+    @Published var lanServerURL: String {
+        didSet { UserDefaults.standard.set(lanServerURL, forKey: "sp_lanServerURL") }
+    }
+    @Published var remoteServerURL: String {
+        didSet { UserDefaults.standard.set(remoteServerURL, forKey: "sp_remoteServerURL") }
+    }
+    @Published var routePreference: RoutePreference {
+        didSet { UserDefaults.standard.set(routePreference.rawValue, forKey: "sp_routePreference") }
+    }
+    @Published var activeRoute: ActiveRoute = .lan
+    @Published var remoteQuality: RemoteQualityPreset {
+        didSet { UserDefaults.standard.set(remoteQuality.rawValue, forKey: "sp_remoteQuality") }
+    }
+    @Published var isSwitchingRoute: Bool = false
     @Published var serverName: String = ""
     @Published var isConnected: Bool = false
     @Published var isLoading: Bool = false
 
-    // Media & Sources
+    // Media, Sources & History
     @Published var allVideos: [VideoItem] = []
     @Published var feedVideos: [VideoItem] = []
     @Published var collectionProgress: [String: CollectionProgressEntry] = [:]
+    @Published var historyItems: [HistoryEntry] = []
+    @Published var isLoadingHistory: Bool = false
     @Published var currentIndex: Int = 0
     @Published var rootDirs: [String] = []
     @Published var rcloneConfigs: [RcloneConfig] = []
@@ -25,6 +42,7 @@ final class AppStore: ObservableObject {
     @Published var hasFFmpeg: Bool = false
     @Published var hasRclone: Bool = false
     @Published var cloudScanning: Bool = false
+    @Published var cloudReady: Bool = true
 
     // Playback State (Always muted by default on every app launch)
     @Published var isMuted: Bool = true
@@ -98,6 +116,13 @@ final class AppStore: ObservableObject {
     private var lastProgressUploadAt: Date = .distantPast
     private var userSoughtCurrentVideo: Bool = false
 
+    // Network path awareness for zero-false-positive LAN vs FRP routing
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "com.tiktoklan.netpath")
+    private var isOnWiFiOrEthernet: Bool = true
+    private var isStrictlyCellular: Bool = false
+    private var lastNetworkReturnCheck: Date = .distantPast
+
     // Player Command Closures wired by FeedPagerViewController
     var onRequestSeek: ((Double, Bool) -> Void)?
     var onRequestSeekRelative: ((Double) -> Void)?
@@ -109,8 +134,17 @@ final class AppStore: ObservableObject {
 
     init() {
         let savedURL = UserDefaults.standard.string(forKey: "sp_serverURL") ?? ""
+        let savedLan = UserDefaults.standard.string(forKey: "sp_lanServerURL") ?? savedURL
+        let savedRemote = UserDefaults.standard.string(forKey: "sp_remoteServerURL") ?? ""
+        let savedPref = UserDefaults.standard.string(forKey: "sp_routePreference") ?? RoutePreference.auto.rawValue
+        let savedRemoteQ = UserDefaults.standard.string(forKey: "sp_remoteQuality") ?? RemoteQualityPreset.smooth1080p.rawValue
+
         self.serverURL = savedURL
-        self.api = APIClient(baseURL: savedURL)
+        self.lanServerURL = savedLan
+        self.remoteServerURL = savedRemote
+        self.routePreference = RoutePreference(rawValue: savedPref) ?? .auto
+        self.remoteQuality = RemoteQualityPreset(rawValue: savedRemoteQ) ?? .smooth1080p
+        self.api = APIClient(baseURL: savedURL.isEmpty ? savedLan : savedURL)
 
         let savedFilter = UserDefaults.standard.string(forKey: "sp_filter") ?? VideoFilter.unwatched.rawValue
         self.currentFilter = VideoFilter(rawValue: savedFilter) ?? .unwatched
@@ -146,33 +180,84 @@ final class AppStore: ObservableObject {
             self.subtitleDelays = delayDict
         }
 
-        if savedURL.isEmpty {
+        if savedURL.isEmpty && savedLan.isEmpty && savedRemote.isEmpty {
             self.showServerConnect = true
+        }
+        startNetworkPathMonitor()
+    }
+
+    private func startNetworkPathMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            let cellOnly = path.usesInterfaceType(.cellular) && !wifi
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasWiFi = self.isOnWiFiOrEthernet
+                self.isOnWiFiOrEthernet = wifi
+                self.isStrictlyCellular = cellOnly
+
+                // When arriving home on Wi-Fi while on Remote FRP in Auto mode, silently switch back to LAN!
+                if wifi && !wasWiFi && self.routePreference == .auto && self.activeRoute == .remote && self.isConnected {
+                    if Date().timeIntervalSince(self.lastNetworkReturnCheck) > 4.0 {
+                        self.lastNetworkReturnCheck = Date()
+                        await self.tryReturnToLANIfAvailable()
+                    }
+                }
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
+    }
+
+    var shouldUseRemoteTranscode: Bool {
+        activeRoute == .remote && remoteQuality != .original && hasFFmpeg
+    }
+
+    func shouldUseSmoothHLS(for item: VideoItem) -> Bool {
+        if smoothVideoIDs.contains(item.id) && hasFFmpeg { return true }
+        return shouldUseRemoteTranscode
+    }
+
+    var effectiveHLSQuality: String {
+        activeRoute == .remote ? remoteQuality.queryValue : "1080p"
+    }
+
+    func setRemoteQuality(_ preset: RemoteQualityPreset) {
+        Haptics.light()
+        remoteQuality = preset
+        if activeRoute == .remote {
+            feedReloadToken = UUID()
+            showToast("外网画质已切换为：\(preset.title)")
+        }
+    }
+
+    /// ALL-OR-NOTHING Collection Cleanup Rule:
+    /// Standalone watched (non-favorite) videos + collections ONLY where EVERY SINGLE episode is marked Watched
+    /// AND NO episode is Favorited (and cloud scan is complete for cloud collections).
+    var cleanableWatchedVideos: [VideoItem] {
+        var byCol: [String: [VideoItem]] = [:]
+        for v in allVideos where v.isCollection {
+            byCol[v.safeCollectionId, default: []].append(v)
+        }
+        var fullyWatchedColIds = Set<String>()
+        for (cid, eps) in byCol {
+            let isCloudCol = eps.contains(where: \.isCloud)
+            if isCloudCol && !cloudReady { continue }
+            if eps.allSatisfy(\.watched) && eps.allSatisfy({ !$0.favorite }) {
+                fullyWatchedColIds.insert(cid)
+            }
+        }
+
+        return allVideos.filter { v in
+            if v.isCollection {
+                return fullyWatchedColIds.contains(v.safeCollectionId)
+            }
+            return v.watched && !v.favorite
         }
     }
 
     var currentVideo: VideoItem? {
         guard feedVideos.indices.contains(currentIndex) else { return nil }
         return feedVideos[currentIndex]
-    }
-
-    /// All videos that will be permanently deleted by `/api/delete-watched`:
-    /// standalone watched (non-favorite) videos + all episodes of any collection that has watched episode(s) and is NOT favorited.
-    var cleanableWatchedVideos: [VideoItem] {
-        var watchedColIds = Set<String>()
-        var favColIds = Set<String>()
-        for v in allVideos where v.isCollection {
-            if v.watched { watchedColIds.insert(v.safeCollectionId) }
-            if v.favorite { favColIds.insert(v.safeCollectionId) }
-        }
-        watchedColIds.subtract(favColIds)
-
-        return allVideos.filter { v in
-            if v.isCollection {
-                return watchedColIds.contains(v.safeCollectionId)
-            }
-            return v.watched && !v.favorite
-        }
     }
 
     /// Grouped UI entries for the Cleanup tab (each watched collection shown cleanly as one collection card).
@@ -315,36 +400,262 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func connect(to url: String, name: String = "") async -> Bool {
+    func connect(to url: String, name: String = "", asRoute: ActiveRoute? = nil) async -> Bool {
         let normalized = APIClient.normalize(url)
         guard !normalized.isEmpty else { return false }
-        api.baseURL = normalized
+        let timeout: TimeInterval = (asRoute == .remote) ? 6.0 : 3.5
         do {
-            let info = try await api.fetchServerInfo()
+            let info = try await api.probeServerInfo(baseURL: normalized, timeout: timeout)
+            api.baseURL = normalized
             serverURL = normalized
+            let detectedRoute = asRoute ?? (Self.looksLikeLAN(normalized) ? .lan : .remote)
+            activeRoute = detectedRoute
+            if detectedRoute == .lan {
+                lanServerURL = normalized
+            } else {
+                remoteServerURL = normalized
+            }
             serverName = name.isEmpty ? info.name : name
             isConnected = true
             showServerConnect = false
             await refreshVideos(resetFeed: true)
             startPeriodicSync()
-            showToast("已连接 \(serverName) · \(info.totalVideos) 个视频")
+            let routeTag = detectedRoute == .lan ? "局域网原画" : "外网 FRP(\(remoteQuality.shortTitle))"
+            showToast("已连接 \(serverName) · \(routeTag)")
             return true
         } catch {
             isConnected = false
-            showToast("连接失败，请确认电脑已启动 TikTokLAN")
+            showToast("连接失败，请检查地址或确认电脑已启动 TikTokLAN")
             return false
         }
     }
 
+    /// Zero-False-Positive LAN-First Adaptive Connection Engine:
+    /// - `.forceLAN`: strictly LAN only (saved LAN IP -> UDP discovery).
+    /// - `.forceRemote`: strictly Remote FRP URL only.
+    /// - `.auto`:
+    ///   1. Strictly Cellular (no Wi-Fi) -> jump directly to Remote FRP.
+    ///   2. On Wi-Fi / Ethernet -> NEVER races WAN! Strictly probes saved LAN IP (2.5s) -> UDP LAN discovery (1.6s)
+    ///      -> 1.2s safety retry on LAN IP. ONLY falls back to Remote FRP if ALL LAN checks fail!
+    func connectAdaptive(showResultToast: Bool = true) async -> Bool {
+        isSwitchingRoute = true
+        defer { isSwitchingRoute = false }
+
+        let lan = APIClient.normalize(lanServerURL)
+        let remote = APIClient.normalize(remoteServerURL)
+
+        switch routePreference {
+        case .forceLAN:
+            if await tryConnectEndpoint(lan, route: .lan, timeout: 2.8) { return true }
+            if let found = await ServerDiscovery.discoverFirstLANServer(timeout: 1.8) {
+                lanServerURL = found.baseURL
+                if await tryConnectEndpoint(found.baseURL, route: .lan, timeout: 2.5, nameOverride: found.name) {
+                    return true
+                }
+            }
+            if showResultToast { showToast("局域网连接失败，请确认处于同一 Wi-Fi 或切换外网线路") }
+            return false
+
+        case .forceRemote:
+            guard !remote.isEmpty else {
+                if showResultToast { showToast("请先在连接设置中填写外网 FRP 地址") }
+                showServerConnect = true
+                return false
+            }
+            if await tryConnectEndpoint(remote, route: .remote, timeout: 6.0) { return true }
+            if showResultToast { showToast("外网 FRP 连接失败，请检查公网地址或电脑 frpc") }
+            return false
+
+        case .auto:
+            // Strictly cellular (not on Wi-Fi) -> go straight to Remote FRP with zero delay
+            if isStrictlyCellular && !remote.isEmpty {
+                if await tryConnectEndpoint(remote, route: .remote, timeout: 6.0) { return true }
+            }
+
+            // On Wi-Fi / Ethernet: STRICTLY verify LAN first (NEVER race WAN!)
+            if !lan.isEmpty {
+                if await tryConnectEndpoint(lan, route: .lan, timeout: 2.5) { return true }
+            }
+            if let found = await ServerDiscovery.discoverFirstLANServer(timeout: 1.6) {
+                lanServerURL = found.baseURL
+                if await tryConnectEndpoint(found.baseURL, route: .lan, timeout: 2.2, nameOverride: found.name) {
+                    return true
+                }
+            }
+            // Safety retry on saved LAN IP (guards against brief iOS Wi-Fi wake-up drop before switching to WAN)
+            if !lan.isEmpty && isOnWiFiOrEthernet {
+                if await tryConnectEndpoint(lan, route: .lan, timeout: 1.4) { return true }
+            }
+
+            // All LAN checks failed -> seamlessly switch to Remote FRP if configured!
+            if !remote.isEmpty {
+                if await tryConnectEndpoint(remote, route: .remote, timeout: 6.0) { return true }
+            }
+
+            if showResultToast { showToast("无法连接服务端，请检查局域网或外网 FRP 配置") }
+            return false
+        }
+    }
+
+    private func tryConnectEndpoint(_ urlStr: String, route: ActiveRoute, timeout: TimeInterval, nameOverride: String = "") async -> Bool {
+        let norm = APIClient.normalize(urlStr)
+        guard !norm.isEmpty else { return false }
+        do {
+            let info = try await api.probeServerInfo(baseURL: norm, timeout: timeout)
+            api.baseURL = norm
+            serverURL = norm
+            activeRoute = route
+            if route == .lan { lanServerURL = norm } else { remoteServerURL = norm }
+            serverName = nameOverride.isEmpty ? info.name : nameOverride
+            isConnected = true
+            showServerConnect = false
+            await refreshVideos(resetFeed: feedVideos.isEmpty)
+            startPeriodicSync()
+            let tag = route == .lan ? "局域网原画" : "外网 FRP · \(remoteQuality.shortTitle)"
+            showToast("已连接 \(serverName)（\(tag)）")
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func tryReturnToLANIfAvailable() async {
+        let lan = APIClient.normalize(lanServerURL)
+        if !lan.isEmpty, (try? await api.probeServerInfo(baseURL: lan, timeout: 2.0)) != nil {
+            flushCurrentPlaybackProgress()
+            api.baseURL = lan
+            serverURL = lan
+            activeRoute = .lan
+            feedReloadToken = UUID()
+            showToast("检测到回家 Wi-Fi，已自动切回局域网原画")
+            return
+        }
+        if let found = await ServerDiscovery.discoverFirstLANServer(timeout: 1.4),
+           (try? await api.probeServerInfo(baseURL: found.baseURL, timeout: 2.0)) != nil {
+            flushCurrentPlaybackProgress()
+            lanServerURL = found.baseURL
+            api.baseURL = found.baseURL
+            serverURL = found.baseURL
+            activeRoute = .lan
+            feedReloadToken = UUID()
+            showToast("检测到回家 Wi-Fi，已自动切回局域网原画")
+        }
+    }
+
+    func setRoutePreference(_ pref: RoutePreference) {
+        Haptics.medium()
+        flushCurrentPlaybackProgress()
+        routePreference = pref
+        Task {
+            let ok = await connectAdaptive(showResultToast: true)
+            if ok {
+                feedReloadToken = UUID()
+            }
+        }
+    }
+
+    func saveServerAddresses(lan: String, remote: String) async -> Bool {
+        lanServerURL = APIClient.normalize(lan)
+        remoteServerURL = APIClient.normalize(remote)
+        return await connectAdaptive(showResultToast: true)
+    }
+
+    private static func looksLikeLAN(_ urlStr: String) -> Bool {
+        guard let host = URL(string: urlStr)?.host?.lowercased() else { return false }
+        if host == "localhost" || host == "127.0.0.1" || host.hasSuffix(".local") { return true }
+        if host.hasPrefix("192.168.") || host.hasPrefix("10.") { return true }
+        if host.hasPrefix("172.") {
+            let parts = host.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) { return true }
+        }
+        return false
+    }
+
     func bootstrap() async {
-        guard !serverURL.isEmpty else {
+        let hasAny = !lanServerURL.isEmpty || !remoteServerURL.isEmpty || !serverURL.isEmpty
+        guard hasAny else {
             showServerConnect = true
             return
         }
-        let ok = await connect(to: serverURL)
+        let ok = await connectAdaptive(showResultToast: false)
         if !ok {
             showServerConnect = true
         }
+    }
+
+    // MARK: - Playback History
+
+    func recordCurrentVideoHistory() {
+        guard isConnected, let v = currentVideo else { return }
+        let pos = max(currentTime, resumePosition(for: v))
+        let dur = duration > 0 ? duration : v.duration
+        Task {
+            try? await api.recordHistory(id: v.id, position: pos, duration: dur)
+        }
+    }
+
+    func refreshHistory() async {
+        guard isConnected, !serverURL.isEmpty else { return }
+        isLoadingHistory = true
+        defer { isLoadingHistory = false }
+        do {
+            let resp = try await api.fetchHistory()
+            historyItems = resp.history ?? []
+            if let cr = resp.cloudReady { cloudReady = cr }
+            if let cs = resp.cloudScanning { cloudScanning = cs }
+        } catch {}
+    }
+
+    func clearHistory(key: String? = nil) async {
+        do {
+            try await api.clearHistory(key: key)
+            if let key {
+                historyItems.removeAll { $0.key == key }
+            } else {
+                historyItems = []
+                showToast("已清空播放历史")
+            }
+        } catch {
+            showToast("清理历史失败")
+        }
+    }
+
+    func playFromHistory(_ entry: HistoryEntry) {
+        if entry.isDeleted {
+            Haptics.light()
+            showToast("该视频已被删除")
+            return
+        }
+        if entry.isLoading {
+            Haptics.light()
+            showToast("网盘目录加载中，请稍候片刻")
+            return
+        }
+
+        // Locate target video (or collection's last episode / first episode)
+        var target = allVideos.first(where: { $0.id == entry.videoId })
+        if target == nil && entry.isCollection && !entry.collectionId.isEmpty {
+            let eps = allVideos
+                .filter { $0.safeCollectionId == entry.collectionId }
+                .sorted { Self.compareEpisodeOrder($0, $1) }
+            target = eps.first
+        }
+        guard var found = target else {
+            showToast("视频尚未加载完成，请稍后重试")
+            return
+        }
+        if entry.position >= 5.0 {
+            found.progress = entry.position
+            if let idx = allVideos.firstIndex(where: { $0.id == found.id }) {
+                allVideos[idx].progress = entry.position
+            }
+            if let idx = feedVideos.firstIndex(where: { $0.id == found.id }) {
+                feedVideos[idx].progress = entry.position
+            }
+        }
+        Haptics.light()
+        showControlSheet = false
+        jumpToVideo(found)
     }
 
     func refreshVideos(resetFeed: Bool, quick: Bool = false) async {
@@ -371,6 +682,7 @@ final class AppStore: ObservableObject {
             hasFFmpeg = resp.hasFfmpeg ?? false
             hasRclone = resp.hasRclone ?? false
             cloudScanning = resp.cloudScanning ?? false
+            cloudReady = resp.cloudReady ?? !cloudScanning
 
             let oldIDs = Set(allVideos.map(\.id))
             let changed = incoming.count != allVideos.count || incoming.contains(where: { !oldIDs.contains($0.id) })
@@ -395,6 +707,7 @@ final class AppStore: ObservableObject {
         hasFFmpeg = resp.hasFfmpeg ?? false
         hasRclone = resp.hasRclone ?? false
         cloudScanning = resp.cloudScanning ?? false
+        cloudReady = resp.cloudReady ?? !cloudScanning
         rebuildFeed(resetIndex: resetFeed)
     }
 
@@ -407,7 +720,7 @@ final class AppStore: ObservableObject {
             switch currentFilter {
             case .unwatched: return !v.watched
             case .favorite: return v.favorite
-            case .watched: return v.watched
+            case .watched: return v.isCollection ? v.isCollectionFullyWatched : v.watched
             case .all: return true
             }
         }
@@ -469,6 +782,7 @@ final class AppStore: ObservableObject {
         resetActiveViewTracking()
         prepareSubtitlesForCurrentVideo()
         feedReloadToken = UUID()
+        recordCurrentVideoHistory()
         announceResumeIfNeeded(for: currentVideo)
         prefetchNextCloudVideo()
     }
@@ -597,6 +911,7 @@ final class AppStore: ObservableObject {
             resetActiveViewTracking()
             prepareSubtitlesForCurrentVideo()
             jumpScrollToken = UUID()
+            recordCurrentVideoHistory()
             announceResumeIfNeeded(for: video)
             prefetchNextCloudVideo()
         } else {
@@ -612,6 +927,7 @@ final class AppStore: ObservableObject {
             resetActiveViewTracking()
             prepareSubtitlesForCurrentVideo()
             feedReloadToken = UUID()
+            recordCurrentVideoHistory()
             announceResumeIfNeeded(for: video)
             prefetchNextCloudVideo()
         }
@@ -656,21 +972,22 @@ final class AppStore: ObservableObject {
         bufferedDuration = 0
         resetActiveViewTracking()
         prepareSubtitlesForCurrentVideo()
+        recordCurrentVideoHistory()
         announceResumeIfNeeded(for: currentVideo)
         prefetchNextCloudVideo()
     }
 
     func markWatched(id: String, watched: Bool, applyCollection: Bool = false) {
-        let targetColId: String? = applyCollection
-            ? (allVideos.first(where: { $0.id == id })?.collectionId)
-            : nil
+        let itemColId = allVideos.first(where: { $0.id == id })?.safeCollectionId ?? ""
 
-        if let cid = targetColId, !cid.isEmpty {
-            for i in allVideos.indices where allVideos[i].safeCollectionId == cid {
+        if applyCollection && !itemColId.isEmpty {
+            for i in allVideos.indices where allVideos[i].safeCollectionId == itemColId {
                 allVideos[i].watched = watched
+                allVideos[i].collectionWatched = watched
             }
-            for i in feedVideos.indices where feedVideos[i].safeCollectionId == cid {
+            for i in feedVideos.indices where feedVideos[i].safeCollectionId == itemColId {
                 feedVideos[i].watched = watched
+                feedVideos[i].collectionWatched = watched
             }
         } else {
             if let idx = allVideos.firstIndex(where: { $0.id == id }) {
@@ -678,6 +995,15 @@ final class AppStore: ObservableObject {
             }
             if let idx = feedVideos.firstIndex(where: { $0.id == id }) {
                 feedVideos[idx].watched = watched
+            }
+            if !itemColId.isEmpty {
+                let allW = allVideos.filter { $0.safeCollectionId == itemColId }.allSatisfy(\.watched)
+                for i in allVideos.indices where allVideos[i].safeCollectionId == itemColId {
+                    allVideos[i].collectionWatched = allW
+                }
+                for i in feedVideos.indices where feedVideos[i].safeCollectionId == itemColId {
+                    feedVideos[i].collectionWatched = allW
+                }
             }
         }
 

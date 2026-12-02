@@ -443,6 +443,29 @@ struct MainFeedView: View {
                         .background(Capsule().fill(.black.opacity(0.32)))
                         .allowsHitTesting(false)
 
+                    if store.activeRoute == .remote {
+                        Button {
+                            bumpLandscapeHUD()
+                            Haptics.light()
+                            store.activeSheetTab = .controls
+                            store.showControlSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 9, weight: .bold))
+                                Text("外网·\(store.remoteQuality.shortTitle)")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .liquidGlass(cornerRadius: 999, tint: .orange.opacity(0.24), borderOpacity: 0.3)
+                            .background(Color.black.opacity(0.001))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     if !store.activeSubtitleTracks.isEmpty || !video.externalSubtitles.isEmpty {
                         Button {
                             bumpLandscapeHUD()

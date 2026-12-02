@@ -363,8 +363,9 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
         guard store.feedVideos.indices.contains(indexPath.item) else { return cell }
 
         let item = store.feedVideos[indexPath.item]
-        let useSmooth = store.smoothVideoIDs.contains(item.id)
-        if let url = store.api.streamURL(for: item, forceSmoothHLS: useSmooth) {
+        let useSmooth = store.shouldUseSmoothHLS(for: item)
+        let hlsQ = store.effectiveHLSQuality
+        if let url = store.api.streamURL(for: item, forceSmoothHLS: useSmooth, hlsQuality: hlsQ) {
             let isCurrent = indexPath.item == store.currentIndex
             if isCurrent {
                 VideoSurfaceContainerView.silenceAllExcept(cell.playerContainer)
@@ -377,7 +378,7 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
             let startPos = store.resumePosition(for: item)
             cell.playerContainer.load(
                 url: url,
-                useHLSFallback: useSmooth,
+                useHLSFallback: false, // libmpv plays both direct stream & transcoded HLS natively while preserving full libass subtitles & speed HUD!
                 active: isCurrent,
                 muted: store.isMuted,
                 fillMode: store.fillMode,

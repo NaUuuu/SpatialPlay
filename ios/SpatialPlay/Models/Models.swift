@@ -108,6 +108,7 @@ struct VideoItem: Identifiable, Codable, Hashable {
     let seasonOrder: Int?
     let episodeIndex: Int?
     let collectionCount: Int?
+    var collectionWatched: Bool?
 
     // Matched external subtitles
     let subtitles: [SubtitleItem]?
@@ -115,6 +116,7 @@ struct VideoItem: Identifiable, Codable, Hashable {
     var isCloud: Bool { sourceType == "rclone" }
     var isCollection: Bool { !(collectionId ?? "").isEmpty }
     var isSeries: Bool { collectionType == "series" }
+    var isCollectionFullyWatched: Bool { collectionWatched ?? watched }
     var safeCollectionId: String { collectionId ?? "" }
     var safeCollectionName: String { collectionName ?? "" }
     var safeSeasonLabel: String { seasonLabel ?? "" }
@@ -196,11 +198,63 @@ struct CollectionProgressEntry: Codable, Hashable {
     let updatedAt: Int64
 }
 
+struct HistoryEntry: Identifiable, Codable, Hashable {
+    var id: String { key }
+    let key: String
+    let isCollection: Bool
+    let videoId: String
+    let videoName: String
+    let collectionId: String
+    let collectionName: String
+    let collectionType: String
+    let seasonLabel: String
+    let episodeIndex: Int
+    let collectionCount: Int
+    let sourceType: String
+    let folder: String
+    let position: Double
+    let duration: Double
+    let playedAt: Int64
+    let explicitlyDeleted: Bool?
+    let status: String // "available", "loading", "deleted"
+    let thumbUrl: String
+
+    var isDeleted: Bool { status == "deleted" }
+    var isLoading: Bool { status == "loading" }
+    var isCloud: Bool { sourceType == "rclone" }
+    var isSeries: Bool { collectionType == "series" }
+
+    var displayTitle: String {
+        isCollection && !collectionName.isEmpty ? collectionName : videoName
+    }
+
+    var displaySubtitle: String {
+        if isCollection {
+            let sPart = isSeries && !seasonLabel.isEmpty ? "\(seasonLabel) · " : ""
+            return "\(sPart)第 \(max(1, episodeIndex))/\(max(1, collectionCount)) 集 · \(videoName)"
+        }
+        return folder.isEmpty ? (isCloud ? "网盘" : "本地") : folder
+    }
+
+    var progressRatio: Double {
+        guard duration > 0, position > 0 else { return 0 }
+        return min(1.0, max(0.0, position / duration))
+    }
+}
+
+struct HistoryResponse: Codable {
+    let ok: Bool?
+    let cloudReady: Bool?
+    let cloudScanning: Bool?
+    let history: [HistoryEntry]?
+}
+
 struct VideosResponse: Codable {
     let rootDirs: [String]?
     let hasFfmpeg: Bool?
     let hasRclone: Bool?
     let cloudScanning: Bool?
+    let cloudReady: Bool?
     let rcloneConfigs: [RcloneConfig]?
     let rcloneSources: [RcloneSource]?
     let collectionProgress: [String: CollectionProgressEntry]?
@@ -327,11 +381,80 @@ enum VideoFillMode: String {
     var title: String { self == .fit ? "自适应" : "铺满裁剪" }
 }
 
-enum SheetTab: String, CaseIterable, Identifiable {
-    case controls = "控制中心"
-    case sources = "片源与网盘"
-    case cleanup = "清理已看"
+enum RoutePreference: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case forceLAN = "lan"
+    case forceRemote = "remote"
+
     var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "自动"
+        case .forceLAN: return "局域网"
+        case .forceRemote: return "外网"
+        }
+    }
+    var detailTitle: String {
+        switch self {
+        case .auto: return "自动（局域网优先）"
+        case .forceLAN: return "强制局域网"
+        case .forceRemote: return "强制外网 FRP"
+        }
+    }
+}
+
+enum ActiveRoute: String {
+    case lan = "lan"
+    case remote = "remote"
+
+    var title: String { self == .lan ? "局域网原画" : "外网 FRP" }
+}
+
+enum RemoteQualityPreset: String, CaseIterable, Identifiable {
+    case saver720p = "720p"
+    case smooth1080p = "1080p"
+    case high1080p = "high"
+    case original = "original"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .saver720p: return "720p 极速 (2M)"
+        case .smooth1080p: return "1080p 流畅 (4M)"
+        case .high1080p: return "1080p 高清 (8M)"
+        case .original: return "原画直出"
+        }
+    }
+    var shortTitle: String {
+        switch self {
+        case .saver720p: return "720p"
+        case .smooth1080p: return "1080p"
+        case .high1080p: return "高清"
+        case .original: return "原画"
+        }
+    }
+    var queryValue: String { rawValue }
+}
+
+enum SheetTab: String, CaseIterable, Identifiable {
+    case controls = "控制"
+    case history = "历史"
+    case sources = "片源"
+    case cleanup = "清理"
+    var id: String { rawValue }
+}
+
+func formatRelativeTime(_ unixTs: Int64) -> String {
+    guard unixTs > 0 else { return "" }
+    let delta = Int(Date().timeIntervalSince1970) - Int(unixTs)
+    if delta < 60 { return "刚刚" }
+    if delta < 3600 { return "\(delta / 60)分钟前" }
+    if delta < 86400 { return "\(delta / 3600)小时前" }
+    if delta < 172800 { return "昨天" }
+    let d = Date(timeIntervalSince1970: TimeInterval(unixTs))
+    let fmt = DateFormatter()
+    fmt.dateFormat = "MM-dd HH:mm"
+    return fmt.string(from: d)
 }
 
 func formatSeconds(_ seconds: Double) -> String {

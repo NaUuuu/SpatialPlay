@@ -53,9 +53,15 @@ public sealed class ServerCore
 
     private List<string> _rootDirs = new();
     private Dictionary<string, bool> _watchedMap = new();
+    private Dictionary<string, bool> _completedCollections = new();
     private Dictionary<string, bool> _favoriteMap = new();
     private Dictionary<string, double> _progressMap = new();
     private Dictionary<string, CollectionProgressEntry> _collectionProgressMap = new();
+    private List<HistoryEntry> _history = new();
+    private readonly SemaphoreSlim _thumbSem = new(2, 2);
+    private readonly Dictionary<string, Task> _thumbInFlight = new();
+    private readonly object _thumbLock = new();
+    private string ThumbsDir => System.IO.Path.Combine(ExeDir, "thumbs");
     private List<RcloneConfig> _rcloneConfigs = new();
     private List<RcloneSource> _rcloneSources = new();
     private bool _rcloneAutoUpdate = true;
@@ -449,9 +455,11 @@ public sealed class ServerCore
                 if (saved == null) return;
 
                 if (saved.Watched != null) _watchedMap = saved.Watched;
+                if (saved.CompletedCollections != null) _completedCollections = saved.CompletedCollections;
                 if (saved.Favorites != null) _favoriteMap = saved.Favorites;
                 if (saved.Progress != null) _progressMap = saved.Progress;
                 if (saved.CollectionProgress != null) _collectionProgressMap = saved.CollectionProgress;
+                if (saved.History != null) _history = saved.History;
                 if (saved.RcloneConfigs != null) _rcloneConfigs = saved.RcloneConfigs;
                 if (saved.RcloneSources != null) _rcloneSources = saved.RcloneSources;
                 if (saved.RcloneAutoUpdate.HasValue) _rcloneAutoUpdate = saved.RcloneAutoUpdate.Value;
@@ -491,9 +499,11 @@ public sealed class ServerCore
             {
                 RootDirs = _rootDirs,
                 Watched = _watchedMap,
+                CompletedCollections = _completedCollections,
                 Favorites = _favoriteMap,
                 Progress = _progressMap,
                 CollectionProgress = _collectionProgressMap,
+                History = _history,
                 RcloneConfigs = _rcloneConfigs,
                 RcloneSources = _rcloneSources,
                 RcloneAutoUpdate = _rcloneAutoUpdate,
@@ -682,16 +692,76 @@ public sealed class ServerCore
 
             CollectionHelper.ComputeCollectionOrdering(merged);
 
-            // Propagate collection-level favorite consistency across all episodes in a collection
+            bool cloudReady = !Rclone.IsScanning && (Rclone.HasSuccessfulScan || _rcloneSources.All(s => !s.Enabled));
+            bool stateDirty = false;
+
+            // Propagate collection-level favorite & ALL-OR-NOTHING watched consistency
             var favCollections = new HashSet<string>(
                 merged.Where(v => !string.IsNullOrEmpty(v.CollectionId) && v.Favorite).Select(v => v.CollectionId));
+
+            var colGroups = merged
+                .Where(v => !string.IsNullOrEmpty(v.CollectionId))
+                .GroupBy(v => v.CollectionId)
+                .ToList();
+
+            foreach (var grp in colGroups)
+            {
+                var cid = grp.Key;
+                bool isFav = favCollections.Contains(cid);
+                bool allWatched = grp.All(x => x.Watched);
+                bool isCloudCol = grp.Any(x => x.SourceType == "rclone");
+                bool sourceReady = !isCloudCol || cloudReady;
+
+                if (sourceReady)
+                {
+                    if (allWatched)
+                    {
+                        if (!_completedCollections.ContainsKey(cid))
+                        {
+                            _completedCollections[cid] = true;
+                            stateDirty = true;
+                        }
+                    }
+                    else if (_completedCollections.ContainsKey(cid))
+                    {
+                        // Previously completed collection received genuinely NEW unwatched episode(s)!
+                        // CollectionWatched automatically becomes false (removed from Cleanup, re-enters unwatched random shuffle)
+                        // and collection resume jumps directly to the first new episode!
+                        _completedCollections.Remove(cid);
+                        var firstNew = grp
+                            .Where(x => !x.Watched)
+                            .OrderBy(x => x.SeasonOrder)
+                            .ThenBy(x => x.EpisodeIndex)
+                            .FirstOrDefault();
+                        if (firstNew != null)
+                        {
+                            _collectionProgressMap[cid] = new CollectionProgressEntry
+                            {
+                                VideoId = firstNew.Id,
+                                Position = 0,
+                                UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                            };
+                        }
+                        stateDirty = true;
+                    }
+                }
+
+                foreach (var v in grp)
+                {
+                    if (isFav) v.Favorite = true;
+                    v.CollectionWatched = allWatched;
+                }
+            }
+
             foreach (var v in merged)
             {
-                if (!string.IsNullOrEmpty(v.CollectionId) && favCollections.Contains(v.CollectionId))
-                    v.Favorite = true;
+                if (string.IsNullOrEmpty(v.CollectionId))
+                    v.CollectionWatched = v.Watched;
                 foreach (var s in v.Subtitles)
                     subById[s.Id] = s;
             }
+
+            if (stateDirty) SaveStateLocked();
 
             merged.Sort((a, b) => b.ModTime.CompareTo(a.ModTime));
             _videos = merged;
@@ -820,6 +890,7 @@ public sealed class ServerCore
                     hasFfmpeg = HasFfmpeg,
                     hasRclone = HasRclone,
                     cloudScanning = scanning,
+                    cloudReady = !scanning && (Rclone.HasSuccessfulScan || _rcloneSources.All(s => !s.Enabled)),
                     rcloneConfigs = _rcloneConfigs,
                     rcloneSources = _rcloneSources,
                     collectionProgress = _collectionProgressMap,
@@ -912,12 +983,174 @@ public sealed class ServerCore
                                 UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
                             };
                         }
+                        RecordHistoryLocked(v, cleanPos, dur);
                     }
                     SaveStateLocked();
                     saved = true;
                 }
             }
             return Results.Json(new { ok = true, saved });
+        });
+
+        // Playback History APIs (Collection-grouped, safe cloud-loading vs deleted status, real frame thumbnails)
+        app.MapGet("/api/history", () =>
+        {
+            var (scanning, _, _, _) = Rclone.GetCloudSnapshot();
+            lock (_stateLock)
+            {
+                bool cloudReady = !scanning && (Rclone.HasSuccessfulScan || _rcloneSources.All(s => !s.Enabled));
+                var existingCols = new Dictionary<string, List<VideoItem>>();
+                foreach (var v in _videos)
+                {
+                    if (!string.IsNullOrEmpty(v.CollectionId))
+                    {
+                        if (!existingCols.TryGetValue(v.CollectionId, out var list))
+                        {
+                            list = new List<VideoItem>();
+                            existingCols[v.CollectionId] = list;
+                        }
+                        list.Add(v);
+                    }
+                }
+
+                var result = new List<HistoryEntry>(_history.Count);
+                foreach (var h in _history)
+                {
+                    string status;
+                    double livePos = h.Position;
+                    double liveDur = h.Duration;
+                    string liveVideoId = h.VideoId;
+                    string liveVideoName = h.VideoName;
+                    int liveEpIdx = h.EpisodeIndex;
+                    int liveColCnt = h.CollectionCount;
+
+                    if (h.ExplicitlyDeleted)
+                    {
+                        status = "deleted";
+                    }
+                    else if (_videoById.TryGetValue(h.VideoId, out var liveV))
+                    {
+                        status = "available";
+                        livePos = _progressMap.TryGetValue(liveV.Id, out var p) ? p : h.Position;
+                        if (liveV.Duration > 0) liveDur = liveV.Duration;
+                        liveEpIdx = liveV.EpisodeIndex;
+                        liveColCnt = liveV.CollectionCount;
+                    }
+                    else if (h.IsCollection && !string.IsNullOrEmpty(h.CollectionId) && existingCols.TryGetValue(h.CollectionId, out var colEps) && colEps.Count > 0)
+                    {
+                        status = "available";
+                        var pick = colEps.OrderBy(x => x.SeasonOrder).ThenBy(x => x.EpisodeIndex).First();
+                        liveVideoId = pick.Id;
+                        liveVideoName = pick.Name;
+                        liveEpIdx = pick.EpisodeIndex;
+                        liveColCnt = pick.CollectionCount;
+                        livePos = _progressMap.TryGetValue(pick.Id, out var p) ? p : 0;
+                    }
+                    else
+                    {
+                        // Not currently in video index: NEVER mark cloud videos deleted while cloud scan is incomplete!
+                        if (h.SourceType == "rclone" && !cloudReady)
+                            status = "loading";
+                        else
+                            status = "deleted";
+                    }
+
+                    result.Add(new HistoryEntry
+                    {
+                        Key = h.Key,
+                        IsCollection = h.IsCollection,
+                        VideoId = liveVideoId,
+                        VideoName = liveVideoName,
+                        CollectionId = h.CollectionId,
+                        CollectionName = h.CollectionName,
+                        CollectionType = h.CollectionType,
+                        SeasonLabel = h.SeasonLabel,
+                        EpisodeIndex = liveEpIdx,
+                        CollectionCount = liveColCnt,
+                        SourceType = h.SourceType,
+                        Folder = h.Folder,
+                        Position = livePos,
+                        Duration = liveDur,
+                        PlayedAt = h.PlayedAt,
+                        ExplicitlyDeleted = h.ExplicitlyDeleted,
+                        Status = status,
+                        ThumbUrl = $"/api/thumb/{liveVideoId}"
+                    });
+                }
+
+                return Results.Json(new
+                {
+                    ok = true,
+                    cloudReady,
+                    cloudScanning = scanning,
+                    history = result
+                });
+            }
+        });
+
+        app.MapPost("/api/history", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var id = root.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
+            double pos = root.TryGetProperty("position", out var pEl) && pEl.TryGetDouble(out var pv) ? pv : -1;
+            double dur = root.TryGetProperty("duration", out var dEl) && dEl.TryGetDouble(out var dv) ? dv : 0;
+            if (string.IsNullOrEmpty(id)) return Results.BadRequest();
+
+            VideoItem? target;
+            lock (_stateLock)
+            {
+                if (!_videoById.TryGetValue(id, out target)) return Results.Json(new { ok = false });
+                double finalPos = pos >= 0 ? pos : (_progressMap.TryGetValue(id, out var savedP) ? savedP : 0);
+                double finalDur = dur > 0 ? dur : target.Duration;
+                RecordHistoryLocked(target, finalPos, finalDur);
+                SaveStateLocked();
+            }
+            _ = Task.Run(() => EnsureThumbnailAsync(target, CancellationToken.None));
+            return Results.Json(new { ok = true });
+        });
+
+        app.MapPost("/api/history/clear", async (HttpContext ctx) =>
+        {
+            string? key = null;
+            try
+            {
+                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+                if (doc.RootElement.TryGetProperty("key", out var kEl)) key = kEl.GetString();
+            }
+            catch { }
+
+            lock (_stateLock)
+            {
+                if (!string.IsNullOrWhiteSpace(key))
+                    _history.RemoveAll(h => h.Key == key);
+                else
+                    _history.Clear();
+                SaveStateLocked();
+            }
+            return Results.Json(new { ok = true });
+        });
+
+        // Video Frame Thumbnail Endpoint (Disk-cached in thumbs/<id>.jpg via FFmpeg)
+        app.MapGet("/api/thumb/{id}", async (HttpContext ctx, string id) =>
+        {
+            var safeId = System.IO.Path.GetFileName(id);
+            if (string.IsNullOrWhiteSpace(safeId)) { ctx.Response.StatusCode = 400; return; }
+            var thumbPath = System.IO.Path.Combine(ThumbsDir, safeId + ".jpg");
+
+            if (!File.Exists(thumbPath))
+            {
+                VideoItem? v;
+                lock (_stateLock) _videoById.TryGetValue(safeId, out v);
+                if (v != null)
+                {
+                    await EnsureThumbnailAsync(v, ctx.RequestAborted);
+                }
+            }
+
+            if (!File.Exists(thumbPath)) { ctx.Response.StatusCode = 404; return; }
+            ctx.Response.Headers["Cache-Control"] = "public, max-age=604800";
+            await Results.File(thumbPath, "image/jpeg").ExecuteAsync(ctx);
         });
 
         app.MapPost("/api/watched", async (HttpContext ctx) =>
@@ -933,17 +1166,36 @@ public sealed class ServerCore
             {
                 if (_videoById.TryGetValue(id, out var target) && applyCollection && !string.IsNullOrEmpty(target.CollectionId))
                 {
-                    foreach (var v in _videos.Where(x => x.CollectionId == target.CollectionId))
+                    var colItems = _videos.Where(x => x.CollectionId == target.CollectionId).ToList();
+                    foreach (var v in colItems)
                     {
                         if (watched) _watchedMap[v.Id] = true; else _watchedMap.Remove(v.Id);
                         v.Watched = watched;
+                        v.CollectionWatched = watched;
                         affected.Add(v.Id);
                     }
+                    if (watched) _completedCollections[target.CollectionId] = true;
+                    else _completedCollections.Remove(target.CollectionId);
                 }
                 else
                 {
                     if (watched) _watchedMap[id] = true; else _watchedMap.Remove(id);
-                    if (_videoById.TryGetValue(id, out var v)) v.Watched = watched;
+                    if (_videoById.TryGetValue(id, out var v))
+                    {
+                        v.Watched = watched;
+                        if (!string.IsNullOrEmpty(v.CollectionId))
+                        {
+                            var colItems = _videos.Where(x => x.CollectionId == v.CollectionId).ToList();
+                            bool allW = colItems.All(x => x.Watched);
+                            foreach (var ep in colItems) ep.CollectionWatched = allW;
+                            if (allW) _completedCollections[v.CollectionId] = true;
+                            else _completedCollections.Remove(v.CollectionId);
+                        }
+                        else
+                        {
+                            v.CollectionWatched = watched;
+                        }
+                    }
                     affected.Add(id);
                 }
                 SaveStateLocked();
@@ -1054,7 +1306,13 @@ public sealed class ServerCore
                     _progressMap.Remove(did);
                 }
                 if (isCollection && targets.Count > 0 && !string.IsNullOrEmpty(targets[0].CollectionId))
-                    _collectionProgressMap.Remove(targets[0].CollectionId);
+                {
+                    var cid = targets[0].CollectionId;
+                    _collectionProgressMap.Remove(cid);
+                    _completedCollections.Remove(cid);
+                    foreach (var h in _history.Where(x => x.CollectionId == cid)) h.ExplicitlyDeleted = true;
+                }
+                foreach (var h in _history.Where(x => delSet.Contains(x.VideoId))) h.ExplicitlyDeleted = true;
                 foreach (var k in _collectionProgressMap.Where(kv => delSet.Contains(kv.Value.VideoId)).Select(kv => kv.Key).ToList())
                     _collectionProgressMap.Remove(k);
                 SaveStateLocked();
@@ -1072,19 +1330,24 @@ public sealed class ServerCore
             List<VideoItem> targets;
             lock (_stateLock)
             {
-                var watchedColIds = new HashSet<string>();
-                var favColIds = new HashSet<string>();
-                foreach (var v in _videos)
+                bool cloudReady = !Rclone.IsScanning && (Rclone.HasSuccessfulScan || _rcloneSources.All(s => !s.Enabled));
+                // ALL-OR-NOTHING Collection Rule:
+                // A collection is eligible for cleanup ONLY when EVERY SINGLE episode is marked Watched
+                // AND NO episode is Favorited (and cloud scan is complete for cloud collections)!
+                var fullyWatchedColIds = new HashSet<string>();
+                foreach (var grp in _videos.Where(v => !string.IsNullOrEmpty(v.CollectionId)).GroupBy(v => v.CollectionId))
                 {
-                    if (string.IsNullOrEmpty(v.CollectionId)) continue;
-                    if (v.Watched) watchedColIds.Add(v.CollectionId);
-                    if (v.Favorite) favColIds.Add(v.CollectionId);
+                    bool isCloudCol = grp.Any(x => x.SourceType == "rclone");
+                    if (isCloudCol && !cloudReady) continue;
+                    if (grp.All(x => x.Watched) && grp.All(x => !x.Favorite))
+                    {
+                        fullyWatchedColIds.Add(grp.Key);
+                    }
                 }
-                watchedColIds.ExceptWith(favColIds);
 
                 targets = _videos.Where(v =>
                     (string.IsNullOrEmpty(v.CollectionId) && v.Watched && !v.Favorite) ||
-                    (!string.IsNullOrEmpty(v.CollectionId) && watchedColIds.Contains(v.CollectionId))
+                    (!string.IsNullOrEmpty(v.CollectionId) && fullyWatchedColIds.Contains(v.CollectionId))
                 ).ToList();
             }
 
@@ -1109,11 +1372,13 @@ public sealed class ServerCore
                         _watchedMap.Remove(v.Id);
                         _favoriteMap.Remove(v.Id);
                         _progressMap.Remove(v.Id);
-                        if (!string.IsNullOrEmpty(v.CollectionId) &&
-                            _collectionProgressMap.TryGetValue(v.CollectionId, out var cp) &&
-                            cp.VideoId == v.Id)
+                        foreach (var h in _history.Where(x => x.VideoId == v.Id || (!string.IsNullOrEmpty(v.CollectionId) && x.CollectionId == v.CollectionId)))
+                            h.ExplicitlyDeleted = true;
+                        if (!string.IsNullOrEmpty(v.CollectionId))
                         {
-                            _collectionProgressMap.Remove(v.CollectionId);
+                            _completedCollections.Remove(v.CollectionId);
+                            if (_collectionProgressMap.TryGetValue(v.CollectionId, out var cp) && cp.VideoId == v.Id)
+                                _collectionProgressMap.Remove(v.CollectionId);
                         }
                     }
 
@@ -1179,6 +1444,7 @@ public sealed class ServerCore
                     hasFfmpeg = HasFfmpeg,
                     hasRclone = HasRclone,
                     cloudScanning = scanning,
+                    cloudReady = !scanning && (Rclone.HasSuccessfulScan || _rcloneSources.All(s => !s.Enabled)),
                     rcloneConfigs = _rcloneConfigs,
                     rcloneSources = _rcloneSources,
                     collectionProgress = _collectionProgressMap,
@@ -1498,6 +1764,161 @@ public sealed class ServerCore
         return meta;
     }
 
+    private void RecordHistoryLocked(VideoItem v, double pos, double dur)
+    {
+        bool isCol = !string.IsNullOrEmpty(v.CollectionId);
+        string key = isCol ? $"col:{v.CollectionId}" : $"vid:{v.Id}";
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        var existing = _history.FirstOrDefault(x => x.Key == key);
+        double finalDur = dur > 0 ? dur : (v.Duration > 0 ? v.Duration : (existing?.Duration ?? 0));
+        double finalPos = pos >= 0 ? pos : (existing?.Position ?? 0);
+
+        _history.RemoveAll(x => x.Key == key);
+        _history.Insert(0, new HistoryEntry
+        {
+            Key = key,
+            IsCollection = isCol,
+            VideoId = v.Id,
+            VideoName = v.Name,
+            CollectionId = v.CollectionId,
+            CollectionName = v.CollectionName,
+            CollectionType = v.CollectionType,
+            SeasonLabel = v.SeasonLabel,
+            EpisodeIndex = v.EpisodeIndex,
+            CollectionCount = v.CollectionCount,
+            SourceType = v.SourceType,
+            Folder = v.Folder,
+            Position = Math.Round(finalPos, 1),
+            Duration = Math.Round(finalDur, 1),
+            PlayedAt = now,
+            ExplicitlyDeleted = false,
+            Status = "available",
+            ThumbUrl = $"/api/thumb/{v.Id}"
+        });
+
+        if (_history.Count > 200)
+            _history.RemoveRange(200, _history.Count - 200);
+    }
+
+    private Task EnsureThumbnailAsync(VideoItem v, CancellationToken ct)
+    {
+        if (!HasFfmpeg) return Task.CompletedTask;
+        Directory.CreateDirectory(ThumbsDir);
+        var outPath = System.IO.Path.Combine(ThumbsDir, v.Id + ".jpg");
+        if (File.Exists(outPath)) return Task.CompletedTask;
+
+        Task task;
+        lock (_thumbLock)
+        {
+            if (_thumbInFlight.TryGetValue(v.Id, out var existing))
+            {
+                task = existing;
+            }
+            else
+            {
+                task = GenerateThumbnailCoreAsync(v, outPath);
+                _thumbInFlight[v.Id] = task;
+            }
+        }
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
+    }
+
+    private async Task GenerateThumbnailCoreAsync(VideoItem v, string outPath)
+    {
+        try
+        {
+            await _thumbSem.WaitAsync();
+            try
+            {
+                if (File.Exists(outPath)) return;
+
+                string inputSpec = v.FullPath;
+                if (v.SourceType == "rclone")
+                {
+                    var (u, _) = await Rclone.GetInternalUrlAsync(v);
+                    if (u == null) return;
+                    inputSpec = u;
+                }
+                else if (!File.Exists(v.FullPath))
+                {
+                    return;
+                }
+
+                var ffExe = Ffmpeg.ResolveFfmpegExe() ?? "ffmpeg";
+                double seekSec = v.Duration > 15 ? Math.Min(8.0, v.Duration * 0.12) : 1.0;
+                var tmpPath = outPath + ".tmp.jpg";
+
+                bool extracted = await RunFfmpegThumbAsync(ffExe, inputSpec, seekSec, tmpPath, CancellationToken.None);
+                if (!extracted && seekSec > 0)
+                {
+                    extracted = await RunFfmpegThumbAsync(ffExe, inputSpec, 0.0, tmpPath, CancellationToken.None);
+                }
+
+                if (extracted && File.Exists(tmpPath) && new FileInfo(tmpPath).Length > 0)
+                {
+                    File.Move(tmpPath, outPath, overwrite: true);
+                }
+                else
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+            }
+            finally
+            {
+                _thumbSem.Release();
+            }
+        }
+        catch { }
+        finally
+        {
+            lock (_thumbLock) _thumbInFlight.Remove(v.Id);
+        }
+    }
+
+    private static async Task<bool> RunFfmpegThumbAsync(string ffExe, string inputSpec, double seekSec, string outPath, CancellationToken ct)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var psi = new ProcessStartInfo(ffExe)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true
+        };
+        psi.ArgumentList.Add("-hide_banner");
+        psi.ArgumentList.Add("-loglevel");
+        psi.ArgumentList.Add("error");
+        if (seekSec > 0.1)
+        {
+            psi.ArgumentList.Add("-ss");
+            psi.ArgumentList.Add(seekSec.ToString("F2", inv));
+        }
+        psi.ArgumentList.Add("-i");
+        psi.ArgumentList.Add(inputSpec);
+        psi.ArgumentList.Add("-frames:v");
+        psi.ArgumentList.Add("1");
+        psi.ArgumentList.Add("-vf");
+        psi.ArgumentList.Add("scale=min(480\\,iw):-2");
+        psi.ArgumentList.Add("-q:v");
+        psi.ArgumentList.Add("5");
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add(outPath);
+
+        try
+        {
+            using var p = Process.Start(psi);
+            if (p == null) return false;
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+            await p.WaitForExitAsync(timeoutCts.Token);
+            return p.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private async Task HandleHlsAsync(HttpContext ctx, string id, string fileReq)
     {
         VideoItem? v;
@@ -1507,11 +1928,17 @@ public sealed class ServerCore
 
         const double segLen = 4.0;
         var mode = ctx.Request.Query["mode"].ToString();
+        var quality = ctx.Request.Query["q"].ToString().ToLowerInvariant();
+        if (quality != "720p" && quality != "high") quality = "1080p";
 
         if (fileReq == "index.m3u8")
         {
             var meta = await ProbeMetaAsync(v);
-            var q = string.IsNullOrEmpty(mode) ? "" : "?mode=" + mode;
+            var qParts = new List<string>();
+            if (!string.IsNullOrEmpty(mode)) qParts.Add("mode=" + mode);
+            if (quality != "1080p") qParts.Add("q=" + quality);
+            var q = qParts.Count > 0 ? "?" + string.Join("&", qParts) : "";
+
             var sb = new StringBuilder();
             sb.AppendLine("#EXTM3U");
             sb.AppendLine("#EXT-X-VERSION:3");
@@ -1535,7 +1962,7 @@ public sealed class ServerCore
 
         if (fileReq.StartsWith("seg_") && fileReq.EndsWith(".ts") && int.TryParse(fileReq[4..^3], out int segIdx) && segIdx >= 0)
         {
-            var cacheKey = $"{id}_{segIdx}_{mode}";
+            var cacheKey = $"{id}_{segIdx}_{mode}_{quality}";
             ctx.Response.ContentType = "video/MP2T";
             ctx.Response.Headers["Cache-Control"] = "public, max-age=3600";
 
@@ -1559,10 +1986,10 @@ public sealed class ServerCore
             var enc = GetBestEncoder();
             bool canCopy = mode != "transcode" && enc == "libx264" && meta.Codec == "h264" && (meta.PixFmt == "yuv420p" || string.IsNullOrEmpty(meta.PixFmt));
 
-            var data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, enc, canCopy, ctx.RequestAborted);
+            var data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, enc, canCopy, quality, ctx.RequestAborted);
             if (data.Length == 0 && !ctx.RequestAborted.IsCancellationRequested && (enc != "libx264" || canCopy))
             {
-                data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, "libx264", false, ctx.RequestAborted);
+                data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, "libx264", false, quality, ctx.RequestAborted);
             }
             if (data.Length > 0)
             {
@@ -1592,9 +2019,16 @@ public sealed class ServerCore
         }
     }
 
-    private async Task<byte[]> RunFfmpegSegmentAsync(string inputSpec, double start, double len, string encoder, bool copyVideo, CancellationToken ct)
+    private async Task<byte[]> RunFfmpegSegmentAsync(string inputSpec, double start, double len, string encoder, bool copyVideo, string quality, CancellationToken ct)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var (maxH, bv, maxRate, bufSize, cq, ab) = quality switch
+        {
+            "720p" => (720, "2M", "2800k", "4M", "27", "96k"),
+            "high" => (1080, "8M", "10M", "14M", "21", "160k"),
+            _ => (1080, "4M", "5500k", "8M", "24", "128k") // default 1080p smooth (ideal for 50Mbps home FRP upload)
+        };
+
         var args = new List<string>
         {
             "-hide_banner", "-loglevel", "error",
@@ -1606,23 +2040,23 @@ public sealed class ServerCore
 
         if (copyVideo)
         {
-            args.AddRange(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+            args.AddRange(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", ab, "-f", "mpegts", "pipe:1"]);
         }
         else if (encoder == "h264_nvenc")
         {
-            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=nv12", "-c:v", "h264_nvenc", "-preset", "fast", "-cq", "24", "-b:v", "4M", "-maxrate", "6M", "-bufsize", "8M", "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+            args.AddRange(["-vf", $"scale=-2:'min({maxH},ih)',format=nv12", "-c:v", "h264_nvenc", "-preset", "fast", "-cq", cq, "-b:v", bv, "-maxrate", maxRate, "-bufsize", bufSize, "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", ab, "-f", "mpegts", "pipe:1"]);
         }
         else if (encoder == "h264_qsv")
         {
-            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=nv12", "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "24", "-b:v", "4M", "-maxrate", "6M", "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+            args.AddRange(["-vf", $"scale=-2:'min({maxH},ih)',format=nv12", "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", cq, "-b:v", bv, "-maxrate", maxRate, "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", ab, "-f", "mpegts", "pipe:1"]);
         }
         else if (encoder == "h264_amf")
         {
-            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=nv12", "-c:v", "h264_amf", "-quality", "speed", "-b:v", "4M", "-maxrate", "6M", "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+            args.AddRange(["-vf", $"scale=-2:'min({maxH},ih)',format=nv12", "-c:v", "h264_amf", "-quality", "speed", "-b:v", bv, "-maxrate", maxRate, "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", ab, "-f", "mpegts", "pipe:1"]);
         }
         else
         {
-            args.AddRange(["-vf", "scale=-2:'min(1080,ih)',format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-maxrate", "5M", "-bufsize", "8M", "-g", "30", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k", "-f", "mpegts", "pipe:1"]);
+            args.AddRange(["-vf", $"scale=-2:'min({maxH},ih)',format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", cq, "-maxrate", maxRate, "-bufsize", bufSize, "-g", "30", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", ab, "-f", "mpegts", "pipe:1"]);
         }
 
         var ffExe = Ffmpeg.ResolveFfmpegExe() ?? "ffmpeg";

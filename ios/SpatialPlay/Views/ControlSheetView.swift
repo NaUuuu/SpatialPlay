@@ -23,6 +23,9 @@ struct ControlSheetView: View {
                         switch store.activeSheetTab {
                         case .controls:
                             controlsTab
+                        case .history:
+                            HistoryTabView()
+                                .environmentObject(store)
                         case .sources:
                             sourcesTab
                         case .cleanup:
@@ -47,7 +50,7 @@ struct ControlSheetView: View {
                             store.showServerConnect = true
                         }
                     } label: {
-                        Label("换电脑", systemImage: "desktopcomputer")
+                        Label("线路/地址", systemImage: store.activeRoute == .remote ? "globe" : "desktopcomputer")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -184,6 +187,72 @@ struct ControlSheetView: View {
                     }
                 }
             }
+
+            // Adaptive / Manual Route Switcher Card (LAN vs Remote FRP)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(store.activeRoute == .lan ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text("当前线路：\(store.activeRoute == .lan ? "局域网原画直连" : "外网 FRP · \(store.remoteQuality.shortTitle)")")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if store.isSwitchingRoute {
+                        ProgressView().scaleEffect(0.75)
+                    } else {
+                        Button("配置外网") {
+                            store.showControlSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                store.showServerConnect = true
+                            }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                    }
+                }
+
+                Picker("线路切换", selection: Binding(
+                    get: { store.routePreference },
+                    set: { store.setRoutePreference($0) }
+                )) {
+                    ForEach(RoutePreference.allCases) { pref in
+                        Text(pref.title).tag(pref)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if store.activeRoute == .remote || !store.remoteServerURL.isEmpty {
+                    HStack(spacing: 8) {
+                        Text("外网流畅画质")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.68))
+                        Spacer()
+                        Menu {
+                            ForEach(RemoteQualityPreset.allCases) { preset in
+                                Button {
+                                    store.setRemoteQuality(preset)
+                                } label: {
+                                    Label(preset.title, systemImage: store.remoteQuality == preset ? "checkmark" : "circle")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(store.remoteQuality.title)
+                                    .font(.system(size: 11, weight: .bold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(.orange.opacity(0.18)))
+                        }
+                    }
+                }
+            }
+            .padding(13)
+            .liquidGlass(cornerRadius: 20, tint: store.activeRoute == .remote ? .orange.opacity(0.12) : .white.opacity(0.06), borderOpacity: 0.22)
 
             VStack(spacing: 0) {
                 prefRow(title: "查看已看列表", subtitle: "单独浏览历史已看视频") {
@@ -373,7 +442,7 @@ struct ControlSheetView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("可清理的已看内容（收藏已自动保护）")
+                        Text("仅列已全部看完的未收藏内容（含未看集的合集不会出现）")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.6))
                         Text(String(format: "%d 项 · %d 个视频 (%.1f MB)", entries.count, cleanable.count, totalMB))

@@ -47,6 +47,7 @@ public sealed class VideoItem
     [JsonPropertyName("seasonOrder")] public int SeasonOrder { get; set; }
     [JsonPropertyName("episodeIndex")] public int EpisodeIndex { get; set; }
     [JsonPropertyName("collectionCount")] public int CollectionCount { get; set; }
+    [JsonPropertyName("collectionWatched")] public bool CollectionWatched { get; set; }
     [JsonIgnore] public string CollectionDirRel { get; set; } = "";
 
     // Matched external subtitles
@@ -110,14 +111,38 @@ public sealed class CollectionProgressEntry
     [JsonPropertyName("updatedAt")] public long UpdatedAt { get; set; }
 }
 
+public sealed class HistoryEntry
+{
+    [JsonPropertyName("key")] public string Key { get; set; } = "";
+    [JsonPropertyName("isCollection")] public bool IsCollection { get; set; }
+    [JsonPropertyName("videoId")] public string VideoId { get; set; } = "";
+    [JsonPropertyName("videoName")] public string VideoName { get; set; } = "";
+    [JsonPropertyName("collectionId")] public string CollectionId { get; set; } = "";
+    [JsonPropertyName("collectionName")] public string CollectionName { get; set; } = "";
+    [JsonPropertyName("collectionType")] public string CollectionType { get; set; } = "";
+    [JsonPropertyName("seasonLabel")] public string SeasonLabel { get; set; } = "";
+    [JsonPropertyName("episodeIndex")] public int EpisodeIndex { get; set; }
+    [JsonPropertyName("collectionCount")] public int CollectionCount { get; set; }
+    [JsonPropertyName("sourceType")] public string SourceType { get; set; } = "local";
+    [JsonPropertyName("folder")] public string Folder { get; set; } = "";
+    [JsonPropertyName("position")] public double Position { get; set; }
+    [JsonPropertyName("duration")] public double Duration { get; set; }
+    [JsonPropertyName("playedAt")] public long PlayedAt { get; set; }
+    [JsonPropertyName("explicitlyDeleted")] public bool ExplicitlyDeleted { get; set; }
+    [JsonPropertyName("status")] public string Status { get; set; } = "available"; // "available", "loading", "deleted"
+    [JsonPropertyName("thumbUrl")] public string ThumbUrl { get; set; } = "";
+}
+
 public sealed class PersistedState
 {
     [JsonPropertyName("rootDir")] public string? RootDir { get; set; }
     [JsonPropertyName("rootDirs")] public List<string>? RootDirs { get; set; }
     [JsonPropertyName("watched")] public Dictionary<string, bool>? Watched { get; set; }
+    [JsonPropertyName("completedCollections")] public Dictionary<string, bool>? CompletedCollections { get; set; }
     [JsonPropertyName("favorites")] public Dictionary<string, bool>? Favorites { get; set; }
     [JsonPropertyName("progress")] public Dictionary<string, double>? Progress { get; set; }
     [JsonPropertyName("collectionProgress")] public Dictionary<string, CollectionProgressEntry>? CollectionProgress { get; set; }
+    [JsonPropertyName("history")] public List<HistoryEntry>? History { get; set; }
     [JsonPropertyName("rcloneConfigs")] public List<RcloneConfig>? RcloneConfigs { get; set; }
     [JsonPropertyName("rcloneSources")] public List<RcloneSource>? RcloneSources { get; set; }
     [JsonPropertyName("rcloneAutoUpdate")] public bool? RcloneAutoUpdate { get; set; }

@@ -18,20 +18,45 @@ final class APIClient {
     static func normalize(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") { s.removeLast() }
-        if !s.isEmpty && !s.hasPrefix("http://") && !s.hasPrefix("https://") {
+        guard !s.isEmpty else { return "" }
+        if !s.hasPrefix("http://") && !s.hasPrefix("https://") {
             s = "http://" + s
         }
-        if let url = URL(string: s), url.port == nil, !s.isEmpty {
-            s += ":25251"
+        // Only auto-append :25251 for plain HTTP bare IPv4 LAN addresses without a port;
+        // preserve https:// and public FRP domains/custom ports verbatim!
+        if s.hasPrefix("http://"), let url = URL(string: s), url.port == nil, let host = url.host {
+            let isIPv4 = host.split(separator: ".").count == 4 && host.allSatisfy { $0.isNumber || $0 == "." }
+            if isIPv4 {
+                s += ":25251"
+            }
         }
         return s
     }
 
-    func streamURL(for item: VideoItem, forceSmoothHLS: Bool) -> URL? {
+    func streamURL(for item: VideoItem, forceSmoothHLS: Bool, hlsQuality: String = "1080p") -> URL? {
         if forceSmoothHLS {
-            return URL(string: "\(baseURL)/api/hls/\(item.id)/index.m3u8?mode=transcode")
+            let q = hlsQuality.isEmpty ? "1080p" : hlsQuality
+            return URL(string: "\(baseURL)/api/hls/\(item.id)/index.m3u8?mode=transcode&q=\(q)")
         }
         return URL(string: "\(baseURL)/api/stream/\(item.id)")
+    }
+
+    func thumbURL(for videoId: String) -> URL? {
+        guard !baseURL.isEmpty, !videoId.isEmpty else { return nil }
+        return URL(string: "\(baseURL)/api/thumb/\(videoId)")
+    }
+
+    func probeServerInfo(baseURL targetURL: String, timeout: TimeInterval) async throws -> ServerInfo {
+        let norm = APIClient.normalize(targetURL)
+        guard let url = URL(string: norm + "/api/info") else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(ServerInfo.self, from: data)
     }
 
     func subtitleURL(for sub: SubtitleItem) -> URL? {
@@ -86,6 +111,20 @@ final class APIClient {
     func fetchVideos(quick: Bool = false) async throws -> VideosResponse {
         let q = quick ? "?quick=1&t=\(Int(Date().timeIntervalSince1970))" : "?t=\(Int(Date().timeIntervalSince1970))"
         return try await get("/api/videos" + q)
+    }
+
+    func fetchHistory() async throws -> HistoryResponse {
+        try await get("/api/history?t=\(Int(Date().timeIntervalSince1970))")
+    }
+
+    func recordHistory(id: String, position: Double, duration: Double) async throws {
+        struct Payload: Encodable { let id: String; let position: Double; let duration: Double }
+        let _: SimpleOKResponse = try await post("/api/history", body: Payload(id: id, position: position, duration: duration))
+    }
+
+    func clearHistory(key: String? = nil) async throws {
+        struct Payload: Encodable { let key: String? }
+        let _: SimpleOKResponse = try await post("/api/history/clear", body: Payload(key: key))
     }
 
     func saveProgress(id: String, position: Double, duration: Double, watchSeconds: Double, clear: Bool = false) async throws {
