@@ -34,6 +34,25 @@ final class APIClient {
         return URL(string: "\(baseURL)/api/stream/\(item.id)")
     }
 
+    func subtitleURL(for sub: SubtitleItem) -> URL? {
+        if sub.url.hasPrefix("http://") || sub.url.hasPrefix("https://") {
+            return URL(string: sub.url)
+        }
+        return URL(string: baseURL + sub.url)
+    }
+
+    func fetchSubtitleText(url: URL) async throws -> String {
+        let (data, resp) = try await session.data(from: url)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        if let utf16 = String(data: data, encoding: .utf16) { return utf16 }
+        let gbEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        if let gb = String(data: data, encoding: String.Encoding(rawValue: gbEnc)) { return gb }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     private func get<T: Decodable>(_ path: String) async throws -> T {
         guard let url = URL(string: baseURL + path) else {
             throw URLError(.badURL)
@@ -69,14 +88,14 @@ final class APIClient {
         return try await get("/api/videos" + q)
     }
 
-    func markWatched(id: String, watched: Bool) async throws {
-        struct Payload: Encodable { let id: String; let watched: Bool }
-        let _: SimpleOKResponse = try await post("/api/watched", body: Payload(id: id, watched: watched))
+    func markWatched(id: String, watched: Bool, applyCollection: Bool = false) async throws -> SimpleOKResponse {
+        struct Payload: Encodable { let id: String; let watched: Bool; let applyCollection: Bool }
+        return try await post("/api/watched", body: Payload(id: id, watched: watched, applyCollection: applyCollection))
     }
 
-    func markFavorite(id: String, favorite: Bool) async throws {
+    func markFavorite(id: String, favorite: Bool) async throws -> SimpleOKResponse {
         struct Payload: Encodable { let id: String; let favorite: Bool }
-        let _: SimpleOKResponse = try await post("/api/favorite", body: Payload(id: id, favorite: favorite))
+        return try await post("/api/favorite", body: Payload(id: id, favorite: favorite))
     }
 
     func deleteOne(id: String) async throws -> SimpleOKResponse {

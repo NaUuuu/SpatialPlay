@@ -50,6 +50,7 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
     private let store: AppStore
     private var collectionView: UICollectionView!
     private var lastReloadToken: UUID = UUID()
+    private var lastJumpToken: UUID = UUID()
     private var lastReportedIndex: Int = 0
     private var lastLayoutSize: CGSize = .zero
 
@@ -94,6 +95,18 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
 
         store.onRequestSeek = { [weak self] seconds, exact in
             self?.activeCell()?.playerContainer.seek(to: seconds, exact: exact)
+        }
+        store.onRequestSeekRelative = { [weak self] delta in
+            self?.activeCell()?.playerContainer.seekRelative(delta)
+        }
+        store.onRequestSelectSubtitle = { [weak self] sid in
+            self?.activeCell()?.playerContainer.selectSubtitle(sid: sid)
+        }
+        store.onRequestSubtitleStyle = { [weak self] style in
+            self?.activeCell()?.playerContainer.applySubtitleStyle(style)
+        }
+        store.onRequestSubtitleDelay = { [weak self] delay in
+            self?.activeCell()?.playerContainer.setSubtitleDelay(delay)
         }
 
         setupGestures()
@@ -154,6 +167,7 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
 
         if store.feedReloadToken != lastReloadToken {
             lastReloadToken = store.feedReloadToken
+            lastJumpToken = store.jumpScrollToken
             lastReportedIndex = store.currentIndex
             collectionView.reloadData()
             DispatchQueue.main.async { [weak self] in
@@ -168,7 +182,21 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
             return
         }
 
-        // Propagate mute / fill mode changes live to active cell
+        if store.jumpScrollToken != lastJumpToken {
+            lastJumpToken = store.jumpScrollToken
+            lastReportedIndex = store.currentIndex
+            if !store.feedVideos.isEmpty {
+                let idx = min(store.currentIndex, store.feedVideos.count - 1)
+                let y = CGFloat(idx) * max(1, collectionView.bounds.height)
+                collectionView.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.activateVisibleCell(at: idx)
+                }
+            }
+            return
+        }
+
+        // Propagate mute / fill mode / subtitle style changes live to active cell
         if let cell = activeCell() {
             cell.playerContainer.setMuted(store.isMuted)
             cell.playerContainer.setFillMode(store.fillMode)
@@ -315,12 +343,20 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
         let useSmooth = store.smoothVideoIDs.contains(item.id)
         if let url = store.api.streamURL(for: item, forceSmoothHLS: useSmooth) {
             let isCurrent = indexPath.item == store.currentIndex
+            let extSubs: [(url: String, label: String)] = item.externalSubtitles.compactMap { sub in
+                guard let subUrl = store.api.subtitleURL(for: sub) else { return nil }
+                return (url: subUrl.absoluteString, label: sub.label)
+            }
+            let savedDelay = store.savedDelay(for: item)
             cell.playerContainer.load(
                 url: url,
                 useHLSFallback: useSmooth,
                 active: isCurrent,
                 muted: store.isMuted,
-                fillMode: store.fillMode
+                fillMode: store.fillMode,
+                externalSubtitles: extSubs,
+                subStyle: store.subtitleStyle,
+                subDelay: savedDelay
             )
             cell.playerContainer.onTimeUpdate = { [weak self] pos, dur in
                 guard let self, !self.store.isScrubbing, self.store.currentIndex == indexPath.item else { return }
@@ -337,6 +373,10 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
                 self.store.bufferPercent = pct
                 self.store.cacheSpeedBytesPerSec = speedBps
                 self.store.bufferedDuration = bufDur
+            }
+            cell.playerContainer.onSubtitleTracksUpdated = { [weak self] tracks in
+                guard let self, self.store.currentIndex == indexPath.item else { return }
+                self.store.activeSubtitleTracks = tracks
             }
         }
         return cell
@@ -368,7 +408,12 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
     private func activateVisibleCell(at activeIdx: Int) {
         for case let cell as VideoFeedCell in collectionView.visibleCells {
             guard let ip = collectionView.indexPath(for: cell) else { continue }
-            cell.playerContainer.setActive(ip.item == activeIdx)
+            let isActive = (ip.item == activeIdx)
+            if isActive, store.feedVideos.indices.contains(activeIdx) {
+                cell.playerContainer.applySubtitleStyle(store.subtitleStyle)
+                cell.playerContainer.setSubtitleDelay(store.currentSubtitleDelay)
+            }
+            cell.playerContainer.setActive(isActive)
             cell.playerContainer.setMuted(store.isMuted)
             cell.playerContainer.setFillMode(store.fillMode)
         }

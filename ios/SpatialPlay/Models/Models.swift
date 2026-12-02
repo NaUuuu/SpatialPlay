@@ -1,5 +1,86 @@
 import Foundation
 
+struct SubtitleItem: Identifiable, Codable, Hashable {
+    let id: String
+    let name: String
+    let label: String
+    let ext: String
+    let url: String
+}
+
+struct SubtitleTrackInfo: Identifiable, Hashable {
+    let id: Int // mpv sid
+    let title: String
+    let lang: String
+    let isExternal: Bool
+    let externalFilename: String?
+    let selected: Bool
+
+    var displayTitle: String {
+        let prefix = isExternal ? "外挂" : "内封"
+        if !title.isEmpty {
+            return "\(prefix) · \(title)"
+        }
+        if !lang.isEmpty {
+            return "\(prefix) · \(lang.uppercased())"
+        }
+        return "\(prefix)字幕 #\(id)"
+    }
+}
+
+enum SubtitleBackgroundStyle: String, CaseIterable, Codable, Identifiable {
+    case outline = "outline"
+    case box = "box"
+    case none = "none"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .outline: return "描边"
+        case .box: return "黑底框"
+        case .none: return "无背景"
+        }
+    }
+}
+
+struct SubtitleStyleSettings: Codable, Equatable {
+    var scale: Double = 1.0          // 0.5 ... 2.0
+    var bold: Bool = false
+    var colorHex: String = "#FFFFFF"
+    var backgroundStyle: SubtitleBackgroundStyle = .outline
+    var position: Int = 94           // 10 ... 100 (100 = bottom)
+    var overrideAssStyle: Bool = false
+
+    static let `default` = SubtitleStyleSettings()
+}
+
+struct SubtitleCue: Identifiable, Hashable {
+    let id: Int
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+struct CleanableEntry: Identifiable, Hashable {
+    let id: String
+    let isCollection: Bool
+    let title: String
+    let subtitle: String
+    let totalBytes: Int64
+    let isCloud: Bool
+    let videoCount: Int
+    let sampleVideoId: String
+    let collectionId: String
+
+    var formattedSize: String {
+        let gb = Double(totalBytes) / 1_073_741_824.0
+        if gb >= 1.0 {
+            return String(format: "%.2f GB", gb)
+        }
+        return String(format: "%.1f MB", Double(totalBytes) / 1_048_576.0)
+    }
+}
+
 struct VideoItem: Identifiable, Codable, Hashable {
     let id: String
     let name: String
@@ -18,7 +99,25 @@ struct VideoItem: Identifiable, Codable, Hashable {
     let needsHls: Bool
     var duration: Double
 
+    // Collection & TV Series metadata
+    let collectionId: String?
+    let collectionName: String?
+    let collectionType: String?
+    let seasonLabel: String?
+    let seasonOrder: Int?
+    let episodeIndex: Int?
+    let collectionCount: Int?
+
+    // Matched external subtitles
+    let subtitles: [SubtitleItem]?
+
     var isCloud: Bool { sourceType == "rclone" }
+    var isCollection: Bool { !(collectionId ?? "").isEmpty }
+    var isSeries: Bool { collectionType == "series" }
+    var safeCollectionId: String { collectionId ?? "" }
+    var safeCollectionName: String { collectionName ?? "" }
+    var safeSeasonLabel: String { seasonLabel ?? "" }
+    var externalSubtitles: [SubtitleItem] { subtitles ?? [] }
 
     var formattedSize: String {
         let gb = Double(size) / 1_073_741_824.0
@@ -33,6 +132,15 @@ struct VideoItem: Identifiable, Codable, Hashable {
             return folder.isEmpty ? (sourceLabel ?? "网盘") : folder
         }
         return folder.isEmpty ? "本地" : folder
+    }
+
+    var collectionBadgeText: String {
+        let ep = episodeIndex ?? 1
+        let total = collectionCount ?? 1
+        if isSeries && !safeSeasonLabel.isEmpty {
+            return "\(safeCollectionName) · \(safeSeasonLabel) · \(ep)/\(total)"
+        }
+        return "\(safeCollectionName) · \(ep)/\(total)"
     }
 }
 
@@ -130,6 +238,9 @@ struct RcloneSourcesResponse: Codable {
 struct SimpleOKResponse: Codable {
     let ok: Bool
     let error: String?
+    let affectedIds: [String]?
+    let deletedIds: [String]?
+    let deletedCount: Int?
 }
 
 struct DirsResponse: Codable {
@@ -141,6 +252,7 @@ struct DirsResponse: Codable {
 struct DeleteWatchedResponse: Codable {
     let ok: Bool
     let deletedCount: Int?
+    let deletedIds: [String]?
     let freedBytes: Int64?
     let failedFiles: [String]?
 }
@@ -233,4 +345,9 @@ func formatTransferSpeed(_ bytesPerSec: Int64) -> String {
         return String(format: "%.1f MB/s", kb / 1024.0)
     }
     return String(format: "%.0f KB/s", kb)
+}
+
+func formatSubDelay(_ delay: Double) -> String {
+    if abs(delay) < 0.005 { return "0.00s" }
+    return String(format: "%+.2fs", delay)
 }

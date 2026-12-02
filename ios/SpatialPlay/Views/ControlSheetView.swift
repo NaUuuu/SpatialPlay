@@ -58,14 +58,19 @@ struct ControlSheetView: View {
                     .font(.system(size: 14, weight: .semibold))
                 }
             }
-            .alert("确定永久删除当前视频？", isPresented: $confirmDeleteCurrent) {
+            .alert((store.currentVideo?.isCollection ?? false) ? "确定永久删除整个合集？" : "确定永久删除当前视频？", isPresented: $confirmDeleteCurrent) {
                 Button("取消", role: .cancel) {}
                 Button("永久删除", role: .destructive) {
                     Task { await store.deleteCurrentVideo() }
                 }
             } message: {
                 if let v = store.currentVideo {
-                    Text("\(v.isCloud ? "【网盘源文件】" : "【本地文件】")\(v.name)")
+                    if v.isCollection {
+                        let cnt = v.collectionCount ?? store.episodesForCurrentCollection().count
+                        Text("将永久删除合集「\(v.safeCollectionName)」的全部 \(cnt) 个视频及外挂字幕，并自动清理空文件夹。")
+                    } else {
+                        Text("\(v.isCloud ? "【网盘源文件】" : "【本地文件】")\(v.name)")
+                    }
                 }
             }
             .alert("确认一键清理已看视频？", isPresented: $confirmDeleteWatched) {
@@ -76,7 +81,7 @@ struct ControlSheetView: View {
             } message: {
                 let list = store.cleanableWatchedVideos
                 let cloudCnt = list.filter(\.isCloud).count
-                Text("将永久删除 \(list.count) 个已看视频（含网盘 \(cloudCnt) 个），已收藏视频已自动保护。")
+                Text("将永久删除 \(list.count) 个视频（含网盘 \(cloudCnt) 个，涉及已看合集将整套删除并清理空文件夹），已收藏内容已自动保护。")
             }
         }
     }
@@ -87,6 +92,7 @@ struct ControlSheetView: View {
         let curVideo = store.currentVideo
         let isWatched = curVideo?.watched ?? false
         let isSmooth = curVideo.map { store.smoothVideoIDs.contains($0.id) } ?? false
+        let isCol = curVideo?.isCollection ?? false
 
         return VStack(spacing: 14) {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
@@ -115,8 +121,50 @@ struct ControlSheetView: View {
                 }
 
                 controlTile(
+                    icon: "captions.bubble.fill",
+                    title: "字幕与样式",
+                    active: !store.activeSubtitleTracks.isEmpty
+                ) {
+                    Haptics.light()
+                    store.showControlSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        store.showSubtitleSheet = true
+                    }
+                }
+
+                controlTile(
+                    icon: "waveform.and.magnifyingglass",
+                    title: "字幕校准",
+                    active: abs(store.currentSubtitleDelay) > 0.005
+                ) {
+                    Haptics.light()
+                    store.showControlSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                            store.showSubtitleSyncOverlay = true
+                        }
+                    }
+                }
+
+                controlTile(
+                    icon: (curVideo?.isSeries ?? false) ? "tv.fill" : "square.stack.fill",
+                    title: isCol ? "合集选集" : "单集视频",
+                    active: isCol
+                ) {
+                    if isCol {
+                        Haptics.light()
+                        store.showControlSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            store.showCollectionSheet = true
+                        }
+                    } else {
+                        store.showToast("当前视频不属于子文件夹合集")
+                    }
+                }
+
+                controlTile(
                     icon: isWatched ? "checkmark.circle.fill" : "checkmark.circle",
-                    title: isWatched ? "已看" : "标为已看",
+                    title: isCol ? (isWatched ? "合集已看" : "合集标已看") : (isWatched ? "已看" : "标为已看"),
                     active: isWatched
                 ) {
                     store.toggleCurrentWatched()
@@ -130,7 +178,7 @@ struct ControlSheetView: View {
                     store.toggleSmoothModeForCurrent()
                 }
 
-                controlTile(icon: "trash.fill", title: "删除当前", active: false, destructive: true) {
+                controlTile(icon: "trash.fill", title: isCol ? "删除合集" : "删除当前", active: false, destructive: true) {
                     if store.currentVideo != nil {
                         confirmDeleteCurrent = true
                     }
@@ -314,21 +362,22 @@ struct ControlSheetView: View {
         }
     }
 
-    // MARK: - Tab 3: Cleanup Watched (Local + Cloud)
+    // MARK: - Tab 3: Cleanup Watched (Top-Placed Delete CTA + Collection Grouping)
 
     private var cleanupTab: some View {
         let cleanable = store.cleanableWatchedVideos
+        let entries = store.cleanableEntries
         let totalMB = Double(store.cleanableWatchedBytes) / 1_048_576.0
 
         return VStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("可清理的已看视频（收藏已自动保护）")
+                        Text("可清理的已看内容（收藏已自动保护）")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.6))
-                        Text(String(format: "%d 个视频 (%.1f MB)", cleanable.count, totalMB))
-                            .font(.system(size: 18, weight: .bold))
+                        Text(String(format: "%d 项 · %d 个视频 (%.1f MB)", entries.count, cleanable.count, totalMB))
+                            .font(.system(size: 17, weight: .bold))
                     }
                     Spacer()
                     Button("全部重扫") {
@@ -338,29 +387,49 @@ struct ControlSheetView: View {
                     .controlSize(.small)
                 }
 
-                if cleanable.isEmpty {
-                    Text("暂无可清理的已看视频")
+                // Prominent Delete CTA pinned cleanly at the TOP above the list!
+                Button(role: .destructive) {
+                    confirmDeleteWatched = true
+                } label: {
+                    Label(
+                        cleanable.isEmpty ? "暂无可清理的已看视频" : "一键永久删除所有已看（\(cleanable.count) 个文件）",
+                        systemImage: "trash.fill"
+                    )
+                    .font(.system(size: 14, weight: .bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 1.0, green: 0.22, blue: 0.37))
+                .disabled(cleanable.isEmpty)
+
+                if entries.isEmpty {
+                    Text("所有未收藏的已看视频已清理完毕")
                         .font(.system(size: 13))
                         .foregroundStyle(.white.opacity(0.5))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 20)
+                        .padding(.vertical, 16)
                 } else {
-                    ForEach(cleanable) { v in
+                    ForEach(entries) { entry in
                         HStack(spacing: 10) {
-                            Image(systemName: v.isCloud ? "icloud.fill" : "folder.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(v.isCloud ? .cyan : .white.opacity(0.7))
+                            Image(systemName: entry.isCollection ? "square.stack.fill" : (entry.isCloud ? "icloud.fill" : "folder.fill"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(entry.isCollection ? .cyan : (entry.isCloud ? .blue : .white.opacity(0.75)))
+                                .frame(width: 24)
+
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(v.name)
+                                Text(entry.title)
                                     .font(.system(size: 12, weight: .semibold))
                                     .lineLimit(1)
-                                Text("\(v.folder) · \(v.formattedSize)")
+                                Text("\(entry.subtitle) · \(entry.formattedSize)")
                                     .font(.system(size: 10))
                                     .foregroundStyle(.white.opacity(0.55))
+                                    .lineLimit(1)
                             }
                             Spacer()
                             Button("保留") {
-                                store.markWatched(id: v.id, watched: false)
+                                Haptics.light()
+                                store.markWatched(id: entry.sampleVideoId, watched: false, applyCollection: entry.isCollection)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
@@ -369,18 +438,6 @@ struct ControlSheetView: View {
                         .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06)))
                     }
                 }
-
-                Button(role: .destructive) {
-                    confirmDeleteWatched = true
-                } label: {
-                    Text("一键永久删除所有已看视频（本地 + 网盘）")
-                        .font(.system(size: 14, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 1.0, green: 0.22, blue: 0.37))
-                .disabled(cleanable.isEmpty)
             }
             .padding(14)
             .liquidGlass(cornerRadius: 20, tint: .white.opacity(0.06), borderOpacity: 0.16)

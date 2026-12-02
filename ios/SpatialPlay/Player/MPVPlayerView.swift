@@ -110,9 +110,16 @@ private final class MPVCore: @unchecked Sendable {
     private var cacheSpeedBps: Int64 = 0
     private var bufferedDurationSec: Double = 0
 
+    // Subtitle state preserved across orientation reinit
+    private var externalSubtitles: [(url: String, label: String)] = []
+    private var currentSubStyle: SubtitleStyleSettings = .default
+    private var currentSubDelay: Double = 0
+    private var desiredSid: Int? = nil // nil = auto, 0 = off, >0 = explicit sid
+
     var onTimeUpdate: ((Double, Double) -> Void)?
     var onPauseChanged: ((Bool) -> Void)?
     var onBufferingUpdate: ((Bool, Int, Int64, Double) -> Void)?
+    var onSubtitleTracksUpdated: (([SubtitleTrackInfo]) -> Void)?
 
     deinit {
         if let handle = mpv {
@@ -122,7 +129,16 @@ private final class MPVCore: @unchecked Sendable {
         }
     }
 
-    func load(urlString: String, metalLayerBitPattern: Int64, active: Bool, muted: Bool, fillMode: VideoFillMode) {
+    func load(
+        urlString: String,
+        metalLayerBitPattern: Int64,
+        active: Bool,
+        muted: Bool,
+        fillMode: VideoFillMode,
+        externalSubs: [(url: String, label: String)],
+        subStyle: SubtitleStyleSettings,
+        subDelay: Double
+    ) {
         queue.async { [weak self] in
             guard let self else { return }
             self.active = active
@@ -130,6 +146,10 @@ private final class MPVCore: @unchecked Sendable {
             self.currentURLString = urlString
             self.currentMuted = muted
             self.currentWID = metalLayerBitPattern
+            self.externalSubtitles = externalSubs
+            self.currentSubStyle = subStyle
+            self.currentSubDelay = subDelay
+            self.desiredSid = nil
 
             if self.mpv == nil || self.destroyed {
                 self.initHandle(wid: metalLayerBitPattern)
@@ -146,6 +166,10 @@ private final class MPVCore: @unchecked Sendable {
             var panscan: Double = (fillMode == .fill) ? 1.0 : 0.0
             mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
 
+            self.applySubStyleLocked(handle, style: subStyle)
+            var delayVal = subDelay
+            mpv_set_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &delayVal)
+
             self.cachedPosition = 0
             self.cachedDuration = 0
             self.isBufferingState = active
@@ -161,16 +185,19 @@ private final class MPVCore: @unchecked Sendable {
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.active = false
             self.currentURLString = nil
+            self.externalSubtitles = []
             self.sendCommand(handle, ["stop"])
         }
     }
 
-    func setActive(_ isActive: Bool, muted: Bool, rate: Double) {
+    func setActive(_ isActive: Bool, muted: Bool, rate: Double, subStyle: SubtitleStyleSettings, subDelay: Double) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.active = isActive
             self.currentMuted = muted
             self.currentRate = rate
+            self.currentSubStyle = subStyle
+            self.currentSubDelay = subDelay
             var pauseFlag: Int32 = isActive ? 0 : 1
             mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
             self.isPausedState = !isActive
@@ -179,6 +206,10 @@ private final class MPVCore: @unchecked Sendable {
                 mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
                 var spd = rate
                 mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &spd)
+                self.applySubStyleLocked(handle, style: subStyle)
+                var d = subDelay
+                mpv_set_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &d)
+                self.emitSubtitleTracksLocked(handle)
             }
         }
     }
@@ -235,9 +266,140 @@ private final class MPVCore: @unchecked Sendable {
         }
     }
 
+    func seekRelative(_ delta: Double) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.sendCommand(handle, ["seek", String(format: "%.3f", delta), "relative+exact"])
+        }
+    }
+
+    func selectSubtitle(sid: Int) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.desiredSid = sid
+            if sid <= 0 {
+                mpv_set_property_string(handle, "sid", "no")
+            } else {
+                mpv_set_property_string(handle, "sid", "\(sid)")
+            }
+            self.emitSubtitleTracksLocked(handle)
+        }
+    }
+
+    func applySubtitleStyle(_ style: SubtitleStyleSettings) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.currentSubStyle = style
+            self.applySubStyleLocked(handle, style: style)
+        }
+    }
+
+    func setSubtitleDelay(_ delay: Double) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.currentSubDelay = delay
+            var d = delay
+            mpv_set_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &d)
+        }
+    }
+
+    private func applySubStyleLocked(_ handle: OpaquePointer, style: SubtitleStyleSettings) {
+        var scaleVal = max(0.4, min(2.5, style.scale))
+        mpv_set_property(handle, "sub-scale", MPV_FORMAT_DOUBLE, &scaleVal)
+
+        var boldFlag: Int32 = style.bold ? 1 : 0
+        mpv_set_property(handle, "sub-bold", MPV_FORMAT_FLAG, &boldFlag)
+
+        mpv_set_property_string(handle, "sub-color", style.colorHex)
+
+        var posVal = Int64(max(5, min(100, style.position)))
+        mpv_set_property(handle, "sub-pos", MPV_FORMAT_INT64, &posVal)
+
+        switch style.backgroundStyle {
+        case .outline:
+            mpv_set_property_string(handle, "sub-back-color", "#00000000")
+            var border: Double = 2.6
+            mpv_set_property(handle, "sub-border-size", MPV_FORMAT_DOUBLE, &border)
+            mpv_set_property_string(handle, "sub-border-color", "#DD000000")
+            var shadow: Double = 1.2
+            mpv_set_property(handle, "sub-shadow-offset", MPV_FORMAT_DOUBLE, &shadow)
+        case .box:
+            mpv_set_property_string(handle, "sub-back-color", "#9A000000")
+            var border: Double = 0.0
+            mpv_set_property(handle, "sub-border-size", MPV_FORMAT_DOUBLE, &border)
+            var shadow: Double = 0.0
+            mpv_set_property(handle, "sub-shadow-offset", MPV_FORMAT_DOUBLE, &shadow)
+        case .none:
+            mpv_set_property_string(handle, "sub-back-color", "#00000000")
+            var border: Double = 0.8
+            mpv_set_property(handle, "sub-border-size", MPV_FORMAT_DOUBLE, &border)
+            mpv_set_property_string(handle, "sub-border-color", "#88000000")
+            var shadow: Double = 0.0
+            mpv_set_property(handle, "sub-shadow-offset", MPV_FORMAT_DOUBLE, &shadow)
+        }
+
+        // "force" overrides ASS script styles completely; "scale" keeps ASS aesthetics while honoring scale/pos
+        mpv_set_property_string(handle, "sub-ass-override", style.overrideAssStyle ? "force" : "scale")
+    }
+
+    private func mountExternalSubtitlesLocked(_ handle: OpaquePointer) {
+        for (idx, sub) in externalSubtitles.enumerated() {
+            // Select the first matched external subtitle automatically if user hasn't manually turned subs off
+            let flag = (idx == 0 && desiredSid == nil) ? "select" : "auto"
+            sendCommand(handle, ["sub-add", sub.url, flag, sub.label])
+        }
+        if let sid = desiredSid {
+            if sid <= 0 {
+                mpv_set_property_string(handle, "sid", "no")
+            } else {
+                mpv_set_property_string(handle, "sid", "\(sid)")
+            }
+        }
+        var d = currentSubDelay
+        mpv_set_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &d)
+        applySubStyleLocked(handle, style: currentSubStyle)
+        emitSubtitleTracksLocked(handle)
+    }
+
+    private func emitSubtitleTracksLocked(_ handle: OpaquePointer) {
+        guard active else { return }
+        guard let cStr = mpv_get_property_string(handle, "track-list") else { return }
+        let jsonStr = String(cString: cStr)
+        mpv_free(cStr)
+
+        guard let data = jsonStr.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return
+        }
+
+        var tracks: [SubtitleTrackInfo] = []
+        for item in arr {
+            guard (item["type"] as? String) == "sub",
+                  let sid = item["id"] as? Int else { continue }
+            let title = (item["title"] as? String) ?? ""
+            let lang = (item["lang"] as? String) ?? ""
+            let external = (item["external"] as? Bool) ?? false
+            let extFile = item["external-filename"] as? String
+            let selected = (item["selected"] as? Bool) ?? false
+            tracks.append(SubtitleTrackInfo(
+                id: sid,
+                title: title,
+                lang: lang,
+                isExternal: external,
+                externalFilename: extFile,
+                selected: selected
+            ))
+        }
+
+        let cb = self.onSubtitleTracksUpdated
+        DispatchQueue.main.async {
+            cb?(tracks)
+        }
+    }
+
     /// Upstream MPVKit #3 fix: MoltenVK only queries CAMetalLayer.drawableSize when the VO initializes.
     /// On portrait <-> landscape rotation, reinitialize the libmpv VO cleanly on the newly-sized CAMetalLayer
-    /// while preserving exact playback position, pause state, mute state, and fill mode!
+    /// while preserving exact playback position, pause state, mute state, fill mode, and subtitle state!
     func reinitVOForNewOrientation(newWID: Int64) {
         queue.async { [weak self] in
             guard let self, let oldHandle = self.mpv, !self.destroyed, let urlStr = self.currentURLString else { return }
@@ -249,9 +411,6 @@ private final class MPVCore: @unchecked Sendable {
             var pausedFlag: Int32 = self.isPausedState ? 1 : 0
             mpv_get_property(oldHandle, "pause", MPV_FORMAT_FLAG, &pausedFlag)
 
-            // Recreate mpv handle bound to the updated landscape/portrait CAMetalLayer dimensions.
-            // Because LAN / local rclone VFS is already cached, reload + start=pos takes <120ms and
-            // guarantees a 100% fresh full-resolution MoltenVK swapchain with zero corner offset!
             self.destroyed = true
             self.mpv = nil
             mpv_set_wakeup_callback(oldHandle, nil, nil)
@@ -269,6 +428,10 @@ private final class MPVCore: @unchecked Sendable {
 
             var spd = self.currentRate
             mpv_set_property(newHandle, "speed", MPV_FORMAT_DOUBLE, &spd)
+
+            self.applySubStyleLocked(newHandle, style: self.currentSubStyle)
+            var d = self.currentSubDelay
+            mpv_set_property(newHandle, "sub-delay", MPV_FORMAT_DOUBLE, &d)
 
             var shouldPause: Int32 = (!self.active || pausedFlag != 0) ? 1 : 0
             mpv_set_property(newHandle, "pause", MPV_FORMAT_FLAG, &shouldPause)
@@ -325,6 +488,14 @@ private final class MPVCore: @unchecked Sendable {
         mpv_set_option_string(handle, "vd-lavc-fast", "yes")
         mpv_set_option_string(handle, "ytdl", "no")
 
+        // Subtitle & libass defaults for crisp CJK rendering
+        mpv_set_option_string(handle, "sub-auto", "no")
+        mpv_set_option_string(handle, "sub-codepage", "utf8:gb18030")
+        mpv_set_option_string(handle, "sub-font", "PingFang SC")
+        mpv_set_option_string(handle, "sub-font-size", "46")
+        mpv_set_option_string(handle, "sub-ass-force-margins", "yes")
+        mpv_set_option_string(handle, "slang", "zh,chi,chs,sc,zho,en,eng")
+
         guard mpv_initialize(handle) >= 0 else {
             mpv_destroy(handle)
             return
@@ -373,10 +544,13 @@ private final class MPVCore: @unchecked Sendable {
                 case MPV_EVENT_START_FILE, MPV_EVENT_SEEK:
                     self.isBufferingState = true
                     self.emitBufferingUpdate()
+                case MPV_EVENT_FILE_LOADED:
+                    self.mountExternalSubtitlesLocked(handle)
                 case MPV_EVENT_PLAYBACK_RESTART:
                     self.isBufferingState = false
                     self.bufferPercent = 100
                     self.emitBufferingUpdate()
+                    self.emitSubtitleTracksLocked(handle)
                 case MPV_EVENT_PROPERTY_CHANGE:
                     guard let dataPtr = event.data else { continue }
                     let prop = dataPtr.assumingMemoryBound(to: mpv_event_property.self).pointee
@@ -451,7 +625,7 @@ private final class MPVCore: @unchecked Sendable {
 #endif
 
 /// Unified high-performance player container:
-/// - Primary engine: `libmpv` (MPVKit) with MoltenVK + Apple VideoToolbox hardware decoding.
+/// - Primary engine: `libmpv` (MPVKit) with MoltenVK + Apple VideoToolbox hardware decoding + native libass subtitles.
 /// - Secondary engine: Apple `AVPlayer` for 1080p HLS smooth transcode mode (or Simulator).
 final class VideoSurfaceContainerView: UIView {
     var onTimeUpdate: ((Double, Double) -> Void)? {
@@ -475,6 +649,13 @@ final class VideoSurfaceContainerView: UIView {
             #endif
         }
     }
+    var onSubtitleTracksUpdated: (([SubtitleTrackInfo]) -> Void)? {
+        didSet {
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            mpvCore.onSubtitleTracksUpdated = onSubtitleTracksUpdated
+            #endif
+        }
+    }
 
     private var currentURL: URL?
     private var usingAVPlayer: Bool = false
@@ -482,6 +663,8 @@ final class VideoSurfaceContainerView: UIView {
     private var desiredMuted: Bool = true
     private var desiredRate: Double = 1.0
     private var desiredFillMode: VideoFillMode = .fit
+    private var desiredSubStyle: SubtitleStyleSettings = .default
+    private var desiredSubDelay: Double = 0
 
     private var avPlayer: AVPlayer?
     private var avPlayerLayer: AVPlayerLayer?
@@ -541,14 +724,24 @@ final class VideoSurfaceContainerView: UIView {
             self.mpvCore.reinitVOForNewOrientation(newWID: wid)
         }
         pendingReinitWork = work
-        // Debounce slightly until iOS rotation animation finishes updating final landscape bounds
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
     }
     #endif
 
-    func load(url: URL, useHLSFallback: Bool, active: Bool, muted: Bool, fillMode: VideoFillMode) {
+    func load(
+        url: URL,
+        useHLSFallback: Bool,
+        active: Bool,
+        muted: Bool,
+        fillMode: VideoFillMode,
+        externalSubtitles: [(url: String, label: String)] = [],
+        subStyle: SubtitleStyleSettings = .default,
+        subDelay: Double = 0
+    ) {
         desiredMuted = muted
         desiredFillMode = fillMode
+        desiredSubStyle = subStyle
+        desiredSubDelay = subDelay
         isActiveSlot = active
 
         #if canImport(Libmpv) && !targetEnvironment(simulator)
@@ -561,6 +754,8 @@ final class VideoSurfaceContainerView: UIView {
             setActive(active)
             setMuted(muted)
             setFillMode(fillMode)
+            applySubtitleStyle(subStyle)
+            setSubtitleDelay(subDelay)
             syncSurfaceLayout()
             return
         }
@@ -580,7 +775,16 @@ final class VideoSurfaceContainerView: UIView {
             metalView.isHidden = false
             syncSurfaceLayout()
             let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(metalView.metalLayer).toOpaque()))
-            mpvCore.load(urlString: url.absoluteString, metalLayerBitPattern: wid, active: active, muted: muted, fillMode: fillMode)
+            mpvCore.load(
+                urlString: url.absoluteString,
+                metalLayerBitPattern: wid,
+                active: active,
+                muted: muted,
+                fillMode: fillMode,
+                externalSubs: externalSubtitles,
+                subStyle: subStyle,
+                subDelay: subDelay
+            )
             #endif
         }
     }
@@ -606,7 +810,7 @@ final class VideoSurfaceContainerView: UIView {
             }
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvCore.setActive(active, muted: desiredMuted, rate: desiredRate)
+            mpvCore.setActive(active, muted: desiredMuted, rate: desiredRate, subStyle: desiredSubStyle, subDelay: desiredSubDelay)
             #endif
         }
     }
@@ -680,6 +884,43 @@ final class VideoSurfaceContainerView: UIView {
             mpvCore.seek(to: clamped, exact: exact)
             #endif
         }
+    }
+
+    func seekRelative(_ delta: Double) {
+        if usingAVPlayer {
+            guard let cur = avPlayer?.currentTime().seconds, cur.isFinite else { return }
+            seek(to: max(0, cur + delta), exact: true)
+        } else {
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            mpvCore.seekRelative(delta)
+            #endif
+        }
+    }
+
+    func selectSubtitle(sid: Int) {
+        #if canImport(Libmpv) && !targetEnvironment(simulator)
+        if !usingAVPlayer {
+            mpvCore.selectSubtitle(sid: sid)
+        }
+        #endif
+    }
+
+    func applySubtitleStyle(_ style: SubtitleStyleSettings) {
+        desiredSubStyle = style
+        #if canImport(Libmpv) && !targetEnvironment(simulator)
+        if !usingAVPlayer {
+            mpvCore.applySubtitleStyle(style)
+        }
+        #endif
+    }
+
+    func setSubtitleDelay(_ delay: Double) {
+        desiredSubDelay = delay
+        #if canImport(Libmpv) && !targetEnvironment(simulator)
+        if !usingAVPlayer {
+            mpvCore.setSubtitleDelay(delay)
+        }
+        #endif
     }
 
     private func loadWithAVPlayer(url: URL) {

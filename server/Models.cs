@@ -2,6 +2,20 @@ using System.Text.Json.Serialization;
 
 namespace SpatialPlayServer;
 
+public sealed class SubtitleItem
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("ext")] public string Ext { get; set; } = "";
+    [JsonPropertyName("url")] public string Url { get; set; } = "";
+    [JsonIgnore] public string FullPath { get; set; } = "";
+    [JsonIgnore] public string SourceType { get; set; } = "local";
+    [JsonIgnore] public string? RcloneCfgId { get; set; }
+    [JsonIgnore] public string? RcloneRemote { get; set; }
+    [JsonIgnore] public string? RclonePath { get; set; }
+}
+
 public sealed class VideoItem
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
@@ -9,11 +23,13 @@ public sealed class VideoItem
     [JsonPropertyName("relPath")] public string RelPath { get; set; } = "";
     [JsonPropertyName("folder")] public string Folder { get; set; } = "";
     [JsonIgnore] public string FullPath { get; set; } = "";
+    [JsonIgnore] public string RootDir { get; set; } = "";
     [JsonPropertyName("sourceType")] public string SourceType { get; set; } = "local";
     [JsonPropertyName("sourceLabel")] public string SourceLabel { get; set; } = "本地";
     [JsonPropertyName("rcloneCfgId")] public string? RcloneCfgId { get; set; }
     [JsonPropertyName("rcloneRemote")] public string? RcloneRemote { get; set; }
     [JsonPropertyName("rclonePath")] public string? RclonePath { get; set; }
+    [JsonIgnore] public string? RcloneBasePath { get; set; }
     [JsonPropertyName("ext")] public string Ext { get; set; } = "";
     [JsonPropertyName("size")] public long Size { get; set; }
     [JsonPropertyName("modTime")] public long ModTime { get; set; }
@@ -21,6 +37,19 @@ public sealed class VideoItem
     [JsonPropertyName("favorite")] public bool Favorite { get; set; }
     [JsonPropertyName("needsHls")] public bool NeedsHls { get; set; }
     [JsonPropertyName("duration")] public double Duration { get; set; }
+
+    // Collection & TV Series metadata
+    [JsonPropertyName("collectionId")] public string CollectionId { get; set; } = "";
+    [JsonPropertyName("collectionName")] public string CollectionName { get; set; } = "";
+    [JsonPropertyName("collectionType")] public string CollectionType { get; set; } = ""; // "", "folder", "series"
+    [JsonPropertyName("seasonLabel")] public string SeasonLabel { get; set; } = "";
+    [JsonPropertyName("seasonOrder")] public int SeasonOrder { get; set; }
+    [JsonPropertyName("episodeIndex")] public int EpisodeIndex { get; set; }
+    [JsonPropertyName("collectionCount")] public int CollectionCount { get; set; }
+    [JsonIgnore] public string CollectionDirRel { get; set; } = "";
+
+    // Matched external subtitles
+    [JsonPropertyName("subtitles")] public List<SubtitleItem> Subtitles { get; set; } = new();
 }
 
 public sealed class RcloneConfig

@@ -86,7 +86,16 @@ struct MainFeedView: View {
                 }
 
                 // Minimalist Main HUD (Generous hit targets so taps NEVER fall through to video)
-                if !shouldHideHUD {
+                if store.showSubtitleSyncOverlay {
+                    VStack {
+                        Spacer()
+                        SubtitleSyncOverlayView()
+                            .environmentObject(store)
+                            .padding(.horizontal, isLandscapeLayout ? 48 : 14)
+                            .padding(.bottom, isLandscapeLayout ? 10 : 18)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if !shouldHideHUD {
                     VStack(spacing: 0) {
                         topBar(compact: isLandscapeLayout)
                             .padding(.top, isLandscapeLayout ? 4 : 6)
@@ -199,6 +208,18 @@ struct MainFeedView: View {
         }
         .sheet(isPresented: $store.showControlSheet) {
             ControlSheetView()
+                .environmentObject(store)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $store.showCollectionSheet) {
+            CollectionSheetView()
+                .environmentObject(store)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $store.showSubtitleSheet) {
+            SubtitleSheetView()
                 .environmentObject(store)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -362,11 +383,39 @@ struct MainFeedView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Minimal Bottom Info Block
+    // MARK: - Minimal Bottom Info Block (With Interactive Collection & Subtitle Pills)
 
     private func bottomMetaBlock(alignment: HorizontalAlignment) -> some View {
-        VStack(alignment: alignment, spacing: 5) {
+        VStack(alignment: alignment, spacing: 6) {
             if let video = store.currentVideo {
+                // Tappable Collection Picker Pill (when video belongs to a subfolder or TV series collection)
+                if video.isCollection {
+                    Button {
+                        bumpLandscapeHUD()
+                        Haptics.light()
+                        store.showCollectionSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: video.isSeries ? "tv.fill" : "square.stack.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.cyan)
+                            Text(video.collectionBadgeText)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .liquidGlass(cornerRadius: 999, tint: .cyan.opacity(0.24), borderOpacity: 0.34)
+                        .background(Color.black.opacity(0.001))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 HStack(spacing: 6) {
                     HStack(spacing: 4) {
                         Image(systemName: video.isCloud ? "icloud.fill" : "folder.fill")
@@ -383,6 +432,7 @@ struct MainFeedView: View {
                         tint: video.isCloud ? .blue.opacity(0.28) : .white.opacity(0.12),
                         borderOpacity: 0.22
                     )
+                    .allowsHitTesting(false)
 
                     Text("\(store.currentIndex + 1)/\(store.feedVideos.count)")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -391,6 +441,35 @@ struct MainFeedView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Capsule().fill(.black.opacity(0.32)))
+                        .allowsHitTesting(false)
+
+                    if !store.activeSubtitleTracks.isEmpty || !video.externalSubtitles.isEmpty {
+                        Button {
+                            bumpLandscapeHUD()
+                            Haptics.light()
+                            store.showSubtitleSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "captions.bubble.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                if abs(store.currentSubtitleDelay) > 0.005 {
+                                    Text(formatSubDelay(store.currentSubtitleDelay))
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .monospacedDigit()
+                                } else {
+                                    Text("字幕")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                            }
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .liquidGlass(cornerRadius: 999, tint: .purple.opacity(0.28), borderOpacity: 0.26)
+                            .background(Color.black.opacity(0.001))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 Text(video.name)
@@ -398,10 +477,10 @@ struct MainFeedView: View {
                     .foregroundStyle(.white.opacity(0.96))
                     .lineLimit(1)
                     .shadow(color: .black.opacity(0.85), radius: 4, y: 1)
+                    .allowsHitTesting(false)
             }
         }
         .frame(maxWidth: .infinity, alignment: alignment == .leading ? .leading : .trailing)
-        .allowsHitTesting(false)
     }
 
     // MARK: - Hairline Interactive Scrubber (Minimum distance 8pt so taps on side rail never collide)

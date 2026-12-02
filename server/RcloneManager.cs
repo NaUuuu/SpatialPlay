@@ -324,7 +324,7 @@ public sealed class RcloneManager
         foreach (var src in srcs.Where(s => s.Enabled))
         {
             if (!cfgMap.TryGetValue(src.ConfigId, out var cfg)) continue;
-            var target = FormatTarget(src.Remote, src.RemotePath);
+            var target = FormatTarget(src.Remote ?? "", src.RemotePath ?? "");
             var (ok, output, err) = await RunRcloneAsync(cfg, ["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", target], 90);
             if (!ok)
             {
@@ -346,6 +346,25 @@ public sealed class RcloneManager
                 ? (string.IsNullOrEmpty(basePath) ? src.Remote : $"{src.Remote}:{basePath.Split('/').Last()}")
                 : src.Label.Trim();
             var sourceLabel = string.IsNullOrWhiteSpace(cfg.Name) ? src.Remote : cfg.Name;
+            var rootScopeKey = $"rclone://{cfg.Id}/{src.Remote}/{basePath}";
+
+            // Group subtitle files by their relative parent directory for O(1) matching
+            var subsByDir = new Dictionary<string, List<(RcloneLsJsonItem Item, string FullRemotePath)>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var it in items)
+            {
+                if (it.IsDir) continue;
+                var ext = System.IO.Path.GetExtension(it.Name).ToLowerInvariant();
+                if (!CollectionHelper.SubtitleExts.Contains(ext)) continue;
+                var relPath = it.Path.Replace('\\', '/').TrimStart('/');
+                var fullRemotePath = string.IsNullOrEmpty(basePath) ? relPath : $"{basePath}/{relPath}";
+                var dirKey = relPath.Contains('/') ? relPath[..relPath.LastIndexOf('/')] : "";
+                if (!subsByDir.TryGetValue(dirKey, out var bucket))
+                {
+                    bucket = new();
+                    subsByDir[dirKey] = bucket;
+                }
+                bucket.Add((it, fullRemotePath));
+            }
 
             foreach (var it in items)
             {
@@ -362,7 +381,7 @@ public sealed class RcloneManager
                 long modUnix = 0;
                 if (DateTimeOffset.TryParse(it.ModTime, out var dto)) modUnix = dto.ToUnixTimeSeconds();
 
-                collected.Add(new VideoItem
+                var video = new VideoItem
                 {
                     Id = id,
                     Name = it.Name,
@@ -373,11 +392,39 @@ public sealed class RcloneManager
                     RcloneCfgId = cfg.Id,
                     RcloneRemote = src.Remote,
                     RclonePath = fullRemotePath,
+                    RcloneBasePath = basePath,
                     Ext = ext,
                     Size = it.Size,
                     ModTime = modUnix,
                     NeedsHls = !ServerCore.NativeIosExts.Contains(ext)
-                });
+                };
+
+                CollectionHelper.AssignCollectionMetadata(video, rootScopeKey, relPath);
+
+                // Match external subtitles in the exact same cloud folder
+                var dirKey = relPath.Contains('/') ? relPath[..relPath.LastIndexOf('/')] : "";
+                if (subsByDir.TryGetValue(dirKey, out var dirSubs))
+                {
+                    foreach (var (subIt, subFullRemote) in dirSubs)
+                    {
+                        if (!CollectionHelper.IsSubtitleMatch(it.Name, subIt.Name)) continue;
+                        var subId = ServerCore.MakeId($"rclone-sub://{cfg.Id}/{src.Remote}/{subFullRemote}");
+                        video.Subtitles.Add(new SubtitleItem
+                        {
+                            Id = subId,
+                            Name = subIt.Name,
+                            Label = CollectionHelper.BuildSubtitleLabel(it.Name, subIt.Name),
+                            Ext = System.IO.Path.GetExtension(subIt.Name).ToLowerInvariant(),
+                            Url = $"/api/subtitle/{subId}",
+                            SourceType = "rclone",
+                            RcloneCfgId = cfg.Id,
+                            RcloneRemote = src.Remote,
+                            RclonePath = subFullRemote
+                        });
+                    }
+                }
+
+                collected.Add(video);
             }
         }
 
@@ -401,12 +448,68 @@ public sealed class RcloneManager
         var (ok, _, err) = await RunRcloneAsync(cfg, ["deletefile", target], 30);
         if (ok)
         {
+            // Also delete matched external subtitle files on the cloud drive
+            foreach (var sub in v.Subtitles)
+            {
+                if (sub.SourceType == "rclone" && !string.IsNullOrEmpty(sub.RclonePath))
+                {
+                    var subTarget = FormatTarget(sub.RcloneRemote ?? v.RcloneRemote ?? "", sub.RclonePath);
+                    _ = await RunRcloneAsync(cfg, ["deletefile", subTarget], 15);
+                }
+            }
             lock (_scanLock)
             {
                 _cloudVideos.RemoveAll(x => x.Id == v.Id);
             }
         }
         return (ok, err);
+    }
+
+    public async Task CleanupEmptyCloudDirsAsync(VideoItem sample)
+    {
+        if (sample.SourceType != "rclone" || string.IsNullOrEmpty(sample.CollectionDirRel)) return;
+        var cfg = _core.GetRcloneConfigById(sample.RcloneCfgId ?? "");
+        if (cfg == null) return;
+        var basePath = (sample.RcloneBasePath ?? "").Trim('/');
+        var colRel = sample.CollectionDirRel.Trim('/');
+        var fullColDir = string.IsNullOrEmpty(basePath) ? colRel : $"{basePath}/{colRel}";
+        if (string.IsNullOrEmpty(fullColDir)) return;
+
+        // Clean empty subdirectories inside the collection directory (safe: rmdirs never deletes non-empty dirs!)
+        var target = FormatTarget(sample.RcloneRemote ?? "", fullColDir);
+        _ = await RunRcloneAsync(cfg, ["rmdirs", target], 25);
+
+        // Also clean empty single-child ancestor chain up to (never removing) basePath
+        if (!string.IsNullOrEmpty(basePath))
+        {
+            var baseTarget = FormatTarget(sample.RcloneRemote ?? "", basePath);
+            _ = await RunRcloneAsync(cfg, ["rmdirs", "--leave-root", baseTarget], 25);
+        }
+    }
+
+    public async Task ProxySubtitleAsync(HttpContext ctx, SubtitleItem sub)
+    {
+        var dummy = new VideoItem
+        {
+            SourceType = "rclone",
+            RcloneCfgId = sub.RcloneCfgId,
+            RcloneRemote = sub.RcloneRemote,
+            RclonePath = sub.RclonePath,
+            Ext = sub.Ext
+        };
+        var (url, err) = await GetInternalUrlAsync(dummy);
+        if (url == null)
+        {
+            ctx.Response.StatusCode = 502;
+            await ctx.Response.WriteAsync(err);
+            return;
+        }
+        using var resp = await _loopbackClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
+        ctx.Response.StatusCode = (int)resp.StatusCode;
+        ctx.Response.ContentType = "text/plain; charset=utf-8";
+        ctx.Response.Headers["Cache-Control"] = "public, max-age=3600";
+        await using var stream = await resp.Content.ReadAsStreamAsync(ctx.RequestAborted);
+        await stream.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
     }
 
     private static int FindFreeLoopbackPort()

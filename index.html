@@ -963,6 +963,7 @@
   <div class="bottom-hud" id="bottomHud">
     <div class="meta-block">
       <div class="meta-pills">
+        <button class="source-chip" id="colChip" style="display:none;pointer-events:auto;cursor:pointer;background:rgba(0,210,255,0.24);border-color:rgba(120,220,255,0.45);" onclick="openCollectionModal()"></button>
         <span class="source-chip" id="sourceChip">本地</span>
         <span class="source-chip muted-meta" id="posChip">0 / 0</span>
         <span class="source-chip muted-meta" id="timeChip">00:00 / 00:00</span>
@@ -1127,23 +1128,35 @@
           </div>
         </div>
 
-        <!-- TAB 3: Cleanup -->
+        <!-- TAB 3: Cleanup (Top-Placed Delete CTA + Collection Grouping) -->
         <div class="tab-pane" id="pane-cleanup">
           <div class="glass-card">
             <div class="setting-row">
               <div>
-                <div class="setting-sub">可清理的已看视频（含本地与网盘 · 收藏自动保护）</div>
+                <div class="setting-sub">可清理的已看内容（含本地与网盘 · 收藏自动保护）</div>
                 <div style="font-size:17px;font-weight:700;margin-top:3px;" id="drawerStatsText">0 个视频 (0 MB)</div>
               </div>
               <button class="pill-btn" onclick="rescanAll()">全部重扫</button>
             </div>
-            <div class="list-box" id="watchedList"></div>
             <button class="danger-btn" id="deleteAllBtn" onclick="deleteAllWatched()">
               一键永久删除所有已看视频（本地 + 网盘，不含收藏）
             </button>
+            <div class="list-box" id="watchedList" style="max-height:42dvh;"></div>
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Collection Episode Picker Modal -->
+  <div class="sheet-backdrop" id="colBackdrop" onclick="if(event.target===this)closeCollectionModal()">
+    <div class="sheet-panel liquid-sheet">
+      <div class="sheet-handle"></div>
+      <div class="card-title" style="padding:0 2px;">
+        <span id="colModalTitle" style="font-size:15px;color:#fff;">合集选集</span>
+        <button class="pill-btn" onclick="closeCollectionModal()">关闭</button>
+      </div>
+      <div class="list-box" id="colEpisodeList" style="max-height:58dvh;"></div>
     </div>
   </div>
 </div>
@@ -1373,6 +1386,16 @@
     return a;
   }
 
+  function compareEpisodes(a, b) {
+    const sa = a.seasonOrder || 0, sb = b.seasonOrder || 0;
+    if (sa !== sb) return sa - sb;
+    const la = a.seasonLabel || '', lb = b.seasonLabel || '';
+    if (la !== lb) return la.localeCompare(lb, undefined, { numeric: true, sensitivity: 'base' });
+    const ea = a.episodeIndex || 0, eb = b.episodeIndex || 0;
+    if (ea !== eb) return ea - eb;
+    return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
+  }
+
   function rebuildFeed(resetIndex) {
     let list = allVideos.filter(v => {
       if (currentFilter === 'unwatched') return !v.watched;
@@ -1385,15 +1408,34 @@
       list = list.filter(v => !sessionPlayedIds.has(v.id));
     }
 
-    if (playOrder === 'random') {
-      list = shuffleArray(list);
-    } else if (playOrder === 'oldest') {
-      list = list.slice().sort((a, b) => a.modTime - b.modTime);
-    } else {
-      list = list.slice().sort((a, b) => b.modTime - a.modTime);
+    // Group collections into atomic units so random shuffle picks collections as a whole
+    // and plays every episode in sequence before advancing to other videos/collections.
+    const units = [];
+    const colMap = new Map();
+    for (const v of list) {
+      if (v.collectionId) {
+        if (!colMap.has(v.collectionId)) colMap.set(v.collectionId, []);
+        colMap.get(v.collectionId).push(v);
+      } else {
+        units.push({ videos: [v], modTime: v.modTime || 0 });
+      }
+    }
+    for (const [, bucket] of colMap) {
+      bucket.sort(compareEpisodes);
+      const maxMod = bucket.reduce((m, x) => Math.max(m, x.modTime || 0), 0);
+      units.push({ videos: bucket, modTime: maxMod });
     }
 
-    feedVideos = list;
+    let orderedUnits = units;
+    if (playOrder === 'random') {
+      orderedUnits = shuffleArray(units);
+    } else if (playOrder === 'oldest') {
+      orderedUnits = units.slice().sort((a, b) => a.modTime - b.modTime);
+    } else {
+      orderedUnits = units.slice().sort((a, b) => b.modTime - a.modTime);
+    }
+
+    feedVideos = orderedUnits.flatMap(u => u.videos);
     if (resetIndex) currentIndex = 0;
     if (currentIndex >= feedVideos.length) currentIndex = Math.max(0, feedVideos.length - 1);
 
@@ -1465,8 +1507,61 @@
       video.dataset.streamSrc = src;
       video.dataset.hlsFallback = hls ? '1' : '0';
       video.src = src;
+      attachExternalSubtitle(video, item);
       video.load();
     }
+  }
+
+  function convertToWebVTT(rawText, ext) {
+    const text = (rawText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const low = (ext || '').toLowerCase();
+    if (low === '.vtt' || text.trimStart().startsWith('WEBVTT')) return text;
+    if (low === '.ass' || low === '.ssa' || text.includes('[Events]')) {
+      const lines = text.split('\n');
+      let out = 'WEBVTT\n\n';
+      const toVtt = t => {
+        const p = t.trim().split(':');
+        if (p.length !== 3) return '00:00:00.000';
+        const sec = p[2].includes('.') ? p[2].padEnd(6, '0') : p[2] + '.000';
+        return `${p[0].padStart(2, '0')}:${p[1].padStart(2, '0')}:${sec}`;
+      };
+      for (const l of lines) {
+        if (!l.startsWith('Dialogue:')) continue;
+        const parts = l.slice(9).split(',');
+        if (parts.length < 10) continue;
+        const body = parts.slice(9).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/g, '\n').trim();
+        if (body) out += `${toVtt(parts[1])} --> ${toVtt(parts[2])}\n${body}\n\n`;
+      }
+      return out;
+    }
+    return 'WEBVTT\n\n' + text.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  }
+
+  async function attachExternalSubtitle(video, item) {
+    Array.from(video.querySelectorAll('track')).forEach(tr => {
+      if (tr.dataset.blobUrl) URL.revokeObjectURL(tr.dataset.blobUrl);
+      tr.remove();
+    });
+    const subs = item.subtitles || [];
+    if (subs.length === 0) return;
+    const sub = subs[0];
+    try {
+      const res = await fetch(sub.url);
+      if (!res.ok) return;
+      const raw = await res.text();
+      if (video.dataset.videoId !== item.id) return;
+      const vtt = convertToWebVTT(raw, sub.ext);
+      const blobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt;charset=utf-8' }));
+      const track = document.createElement('track');
+      track.kind = 'subtitles';
+      track.label = sub.label || '外挂字幕';
+      track.srclang = 'zh';
+      track.src = blobUrl;
+      track.default = true;
+      track.dataset.blobUrl = blobUrl;
+      video.appendChild(track);
+      if (video.textTracks && video.textTracks[0]) video.textTracks[0].mode = 'showing';
+    } catch (_) {}
   }
 
   function activateSlide(idx, markPreviousWatched) {
@@ -1517,6 +1612,16 @@
   function updateCurrentHUD() {
     const item = feedVideos[currentIndex];
     if (!item) return;
+
+    const colChip = document.getElementById('colChip');
+    if (item.collectionId) {
+      const prefix = item.collectionType === 'series' ? '📺 ' : '📚 ';
+      const seasonPart = item.seasonLabel ? ` · ${item.seasonLabel}` : '';
+      colChip.textContent = `${prefix}${item.collectionName}${seasonPart} · ${item.episodeIndex || 1}/${item.collectionCount || 1} ▾`;
+      colChip.style.display = 'inline-flex';
+    } else {
+      colChip.style.display = 'none';
+    }
 
     const srcChip = document.getElementById('sourceChip');
     if (item.sourceType === 'rclone') {
@@ -1830,15 +1935,22 @@
     });
   }
 
-  async function markWatched(id, watched) {
+  async function markWatched(id, watched, applyCollection = false) {
     const item = allVideos.find(v => v.id === id);
-    if (item) item.watched = watched;
+    if (applyCollection && item && item.collectionId) {
+      allVideos.forEach(v => { if (v.collectionId === item.collectionId) v.watched = watched; });
+      feedVideos.forEach(v => { if (v.collectionId === item.collectionId) v.watched = watched; });
+    } else {
+      if (item) item.watched = watched;
+      const fItem = feedVideos.find(v => v.id === id);
+      if (fItem) fItem.watched = watched;
+    }
     updateWatchedBadge();
     try {
       await fetch('/api/watched', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, watched })
+        body: JSON.stringify({ id, watched, applyCollection })
       });
     } catch (_) {}
   }
@@ -1846,27 +1958,73 @@
   async function toggleCurrentWatched() {
     const item = feedVideos[currentIndex];
     if (!item) return;
-    await markWatched(item.id, !item.watched);
+    const isCol = !!item.collectionId;
+    const next = !item.watched;
+    await markWatched(item.id, next, isCol);
     updateCurrentHUD();
-    showToast(item.watched ? '已标记为已看' : '已取消已看标记');
+    showToast(isCol ? (next ? '已将整个合集标为已看' : '已将整个合集恢复未看') : (next ? '已标记为已看' : '已取消已看标记'));
   }
 
   async function toggleCurrentFavorite() {
     const item = feedVideos[currentIndex];
     if (!item) return;
-    item.favorite = !item.favorite;
-    const orig = allVideos.find(v => v.id === item.id);
-    if (orig) orig.favorite = item.favorite;
+    const target = !item.favorite;
+    if (item.collectionId) {
+      allVideos.forEach(v => { if (v.collectionId === item.collectionId) v.favorite = target; });
+      feedVideos.forEach(v => { if (v.collectionId === item.collectionId) v.favorite = target; });
+      showToast(target ? `已收藏整个合集 (${item.collectionCount || ''} 集)` : '已取消收藏整个合集');
+    } else {
+      item.favorite = target;
+      const orig = allVideos.find(v => v.id === item.id);
+      if (orig) orig.favorite = target;
+      showToast(target ? '已收藏保护' : '已取消收藏');
+    }
     updateCurrentHUD();
     updateWatchedBadge();
-    showToast(item.favorite ? '已收藏保护' : '已取消收藏');
     try {
       await fetch('/api/favorite', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: item.id, favorite: item.favorite })
+        body: JSON.stringify({ id: item.id, favorite: target })
       });
     } catch (_) {}
+  }
+
+  function openCollectionModal() {
+    const cur = feedVideos[currentIndex];
+    if (!cur || !cur.collectionId) return;
+    const eps = allVideos.filter(v => v.collectionId === cur.collectionId).sort(compareEpisodes);
+    document.getElementById('colModalTitle').textContent = `${cur.collectionName} (共 ${eps.length} 集)`;
+    const el = document.getElementById('colEpisodeList');
+    el.innerHTML = eps.map(ep => {
+      const active = ep.id === cur.id;
+      const sTag = ep.seasonLabel ? `[${escapeHtml(ep.seasonLabel)}] ` : '';
+      return `
+        <div class="list-item" style="cursor:pointer;${active ? 'border:1px solid rgba(0,220,255,0.7);background:rgba(0,220,255,0.16);' : ''}" onclick="jumpToCollectionEpisode('${ep.id}')">
+          <div class="list-item-main">
+            <div class="list-item-title">${active ? '▶ ' : ''}${ep.episodeIndex || ''}. ${sTag}${escapeHtml(ep.name)}</div>
+            <div class="list-item-sub">${formatBytes(ep.size)} ${ep.watched ? '· 已看' : ''}</div>
+          </div>
+        </div>`;
+    }).join('');
+    document.getElementById('colBackdrop').classList.add('open');
+  }
+
+  function closeCollectionModal() {
+    document.getElementById('colBackdrop').classList.remove('open');
+  }
+
+  function jumpToCollectionEpisode(id) {
+    closeCollectionModal();
+    const idx = feedVideos.findIndex(v => v.id === id);
+    if (idx >= 0) {
+      goToSlide(idx, false);
+    } else {
+      const target = allVideos.find(v => v.id === id);
+      if (!target) return;
+      feedVideos.splice(currentIndex, 0, target);
+      renderSlides();
+    }
   }
 
   function toggleFitMode() {
@@ -1962,8 +2120,20 @@
     document.getElementById('drawerSpeedBtn').textContent = longPressSpeed.toFixed(1) + 'x';
   }
 
+  function getCleanableVideos() {
+    const watchedCols = new Set();
+    const favCols = new Set();
+    for (const v of allVideos) {
+      if (!v.collectionId) continue;
+      if (v.watched) watchedCols.add(v.collectionId);
+      if (v.favorite) favCols.add(v.collectionId);
+    }
+    for (const f of favCols) watchedCols.delete(f);
+    return allVideos.filter(v => v.collectionId ? watchedCols.has(v.collectionId) : (v.watched && !v.favorite));
+  }
+
   function updateWatchedBadge() {
-    const cleanable = allVideos.filter(v => v.watched && !v.favorite);
+    const cleanable = getCleanableVideos();
     const badge = document.getElementById('watchedBadge');
     badge.textContent = cleanable.length > 99 ? '99+' : String(cleanable.length);
     badge.classList.toggle('visible', cleanable.length > 0);
@@ -1972,8 +2142,12 @@
   async function deleteCurrentVideo() {
     const item = feedVideos[currentIndex];
     if (!item) return;
+    const isCol = !!item.collectionId;
     const tag = item.sourceType === 'rclone' ? '【网盘源文件】' : '【本地文件】';
-    if (!confirm(`确定永久删除${tag}：\n${item.name}？`)) return;
+    const promptMsg = isCol
+      ? `确定永久删除整个合集「${item.collectionName}」（共 ${item.collectionCount || ''} 个视频并清理空文件夹）？`
+      : `确定永久删除${tag}：\n${item.name}？`;
+    if (!confirm(promptMsg)) return;
 
     const v = getActiveVideo();
     if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
@@ -1986,23 +2160,24 @@
       });
       const data = await res.json();
       if (!data.ok) { showToast('删除失败: ' + (data.error || '未知错误')); return; }
-      allVideos = allVideos.filter(x => x.id !== item.id);
-      feedVideos.splice(currentIndex, 1);
+      const deletedSet = new Set(data.deletedIds || [item.id]);
+      allVideos = allVideos.filter(x => !deletedSet.has(x.id));
+      feedVideos = feedVideos.filter(x => !deletedSet.has(x.id));
       if (currentIndex >= feedVideos.length) currentIndex = Math.max(0, feedVideos.length - 1);
       updateWatchedBadge();
       renderSlides();
       closeSheet();
-      showToast('已永久删除');
+      showToast(isCol ? `已删除整个合集 (${deletedSet.size} 集)` : '已永久删除');
     } catch (_) {
       showToast('请求失败');
     }
   }
 
   async function deleteAllWatched() {
-    const cleanable = allVideos.filter(v => v.watched && !v.favorite);
+    const cleanable = getCleanableVideos();
     if (cleanable.length === 0) return;
     const cloudCnt = cleanable.filter(v => v.sourceType === 'rclone').length;
-    const msg = `将永久删除 ${cleanable.length} 个已看视频（其中网盘 ${cloudCnt} 个，收藏视频已自动保护）。确认继续？`;
+    const msg = `将永久删除 ${cleanable.length} 个视频（其中网盘 ${cloudCnt} 个，涉及已看合集将整套删除并清理空文件夹，收藏内容已自动保护）。确认继续？`;
     if (!confirm(msg)) return;
 
     videoPool.forEach(v => { v.pause(); v.removeAttribute('src'); v.load(); });
@@ -2036,7 +2211,7 @@
   }
 
   function renderCleanupPane() {
-    const cleanable = allVideos.filter(v => v.watched && !v.favorite);
+    const cleanable = getCleanableVideos();
     const totalBytes = cleanable.reduce((s, v) => s + (v.size || 0), 0);
     document.getElementById('drawerStatsText').textContent = `${cleanable.length} 个视频 (${formatBytes(totalBytes)})`;
     document.getElementById('deleteAllBtn').disabled = cleanable.length === 0;
@@ -2046,21 +2221,39 @@
       listEl.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.48);text-align:center;padding:14px;">暂无待清理的已看视频</div>';
       return;
     }
-    listEl.innerHTML = cleanable.map(v => `
+
+    const rows = [];
+    const colGroups = new Map();
+    for (const v of cleanable) {
+      if (v.collectionId) {
+        if (!colGroups.has(v.collectionId)) colGroups.set(v.collectionId, []);
+        colGroups.get(v.collectionId).push(v);
+      } else {
+        rows.push({ isCol: false, title: v.name, sub: `${v.folder} · ${formatBytes(v.size)}`, bytes: v.size || 0, sampleId: v.id, cloud: v.sourceType === 'rclone' });
+      }
+    }
+    for (const [, items] of colGroups) {
+      const f = items[0];
+      const b = items.reduce((s, x) => s + (x.size || 0), 0);
+      rows.push({ isCol: true, title: f.collectionName, sub: `合集 · 共 ${items.length} 集 · ${formatBytes(b)}`, bytes: b, sampleId: f.id, cloud: f.sourceType === 'rclone' });
+    }
+    rows.sort((a, b) => b.bytes - a.bytes);
+
+    listEl.innerHTML = rows.map(r => `
       <div class="list-item">
         <div class="list-item-main">
-          <div class="list-item-title">${v.sourceType === 'rclone' ? '☁️ ' : '📁 '}${escapeHtml(v.name)}</div>
-          <div class="list-item-sub">${escapeHtml(v.folder)} · ${formatBytes(v.size)}</div>
+          <div class="list-item-title">${r.isCol ? '📚 ' : (r.cloud ? '☁️ ' : '📁 ')}${escapeHtml(r.title)}</div>
+          <div class="list-item-sub">${escapeHtml(r.sub)}</div>
         </div>
-        <button class="pill-btn" onclick="unmarkWatchedFromSheet('${v.id}')">保留</button>
+        <button class="pill-btn" onclick="unmarkWatchedFromSheet('${r.sampleId}', ${r.isCol})">保留</button>
       </div>
     `).join('');
   }
 
-  async function unmarkWatchedFromSheet(id) {
-    await markWatched(id, false);
+  async function unmarkWatchedFromSheet(id, isCol) {
+    await markWatched(id, false, !!isCol);
     renderCleanupPane();
-    showToast('已恢复为未看');
+    showToast(isCol ? '已将整个合集恢复为未看' : '已恢复为未看');
   }
 
   function renderSourcesPane() {

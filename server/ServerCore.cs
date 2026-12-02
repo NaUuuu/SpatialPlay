@@ -65,6 +65,7 @@ public sealed class ServerCore
     private List<VideoItem> _localVideos = new();
     private List<VideoItem> _videos = new();
     private Dictionary<string, VideoItem> _videoById = new();
+    private Dictionary<string, SubtitleItem> _subtitleById = new();
 
     public RcloneManager Rclone { get; }
     public FfmpegManager Ffmpeg { get; }
@@ -563,12 +564,24 @@ public sealed class ServerCore
     {
         try
         {
+            var videoFiles = new List<(string Path, string Ext)>();
+            var subFiles = new List<(string Path, string Name, string Ext)>();
+
             foreach (var file in Directory.EnumerateFiles(curDir))
             {
                 var ext = System.IO.Path.GetExtension(file).ToLowerInvariant();
-                if (!SupportedExts.Contains(ext)) continue;
-                if (!seen.Add(file)) continue;
+                if (SupportedExts.Contains(ext))
+                {
+                    if (seen.Add(file)) videoFiles.Add((file, ext));
+                }
+                else if (CollectionHelper.SubtitleExts.Contains(ext))
+                {
+                    subFiles.Add((file, System.IO.Path.GetFileName(file), ext));
+                }
+            }
 
+            foreach (var (file, ext) in videoFiles)
+            {
                 FileInfo fi;
                 try { fi = new FileInfo(file); } catch { continue; }
                 if (!fi.Exists || fi.Length == 0) continue;
@@ -581,13 +594,14 @@ public sealed class ServerCore
                     if (_videoById.TryGetValue(id, out var existing)) oldDur = existing.Duration;
                 }
 
-                list.Add(new VideoItem
+                var item = new VideoItem
                 {
                     Id = id,
                     Name = fi.Name,
                     RelPath = rel,
                     Folder = folderBase,
                     FullPath = file,
+                    RootDir = rootDir,
                     SourceType = "local",
                     SourceLabel = "本地",
                     Ext = ext,
@@ -595,7 +609,29 @@ public sealed class ServerCore
                     ModTime = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds(),
                     NeedsHls = !NativeIosExts.Contains(ext),
                     Duration = oldDur
-                });
+                };
+
+                CollectionHelper.AssignCollectionMetadata(item, rootDir, rel);
+
+                foreach (var sf in subFiles)
+                {
+                    if (!CollectionHelper.IsSubtitleMatch(fi.Name, sf.Name)) continue;
+                    var subId = MakeId($"sub://{sf.Path}");
+                    item.Subtitles.Add(new SubtitleItem
+                    {
+                        Id = subId,
+                        Name = sf.Name,
+                        Label = CollectionHelper.BuildSubtitleLabel(fi.Name, sf.Name),
+                        Ext = sf.Ext,
+                        Url = $"/api/subtitle/{subId}",
+                        FullPath = sf.Path,
+                        SourceType = "local"
+                    });
+                }
+                if (item.Subtitles.Count > 1)
+                    item.Subtitles.Sort((a, b) => NaturalStringComparer.Instance.Compare(a.Name, b.Name));
+
+                list.Add(item);
             }
 
             foreach (var sub in Directory.EnumerateDirectories(curDir))
@@ -617,6 +653,7 @@ public sealed class ServerCore
         {
             var merged = new List<VideoItem>(_localVideos.Count + cloud.Count);
             var byId = new Dictionary<string, VideoItem>(_localVideos.Count + cloud.Count);
+            var subById = new Dictionary<string, SubtitleItem>();
 
             foreach (var v in _localVideos)
             {
@@ -635,9 +672,23 @@ public sealed class ServerCore
                 byId[v.Id] = v;
             }
 
+            CollectionHelper.ComputeCollectionOrdering(merged);
+
+            // Propagate collection-level favorite consistency across all episodes in a collection
+            var favCollections = new HashSet<string>(
+                merged.Where(v => !string.IsNullOrEmpty(v.CollectionId) && v.Favorite).Select(v => v.CollectionId));
+            foreach (var v in merged)
+            {
+                if (!string.IsNullOrEmpty(v.CollectionId) && favCollections.Contains(v.CollectionId))
+                    v.Favorite = true;
+                foreach (var s in v.Subtitles)
+                    subById[s.Id] = s;
+            }
+
             merged.Sort((a, b) => b.ModTime.CompareTo(a.ModTime));
             _videos = merged;
             _videoById = byId;
+            _subtitleById = subById;
         }
         StateUpdated?.Invoke();
     }
@@ -771,16 +822,33 @@ public sealed class ServerCore
         app.MapPost("/api/watched", async (HttpContext ctx) =>
         {
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var id = doc.RootElement.GetProperty("id").GetString() ?? "";
-            var watched = doc.RootElement.GetProperty("watched").GetBoolean();
+            var root = doc.RootElement;
+            var id = root.GetProperty("id").GetString() ?? "";
+            var watched = root.GetProperty("watched").GetBoolean();
+            bool applyCollection = root.TryGetProperty("applyCollection", out var acEl) && acEl.ValueKind == JsonValueKind.True;
+
+            var affected = new List<string>();
             lock (_stateLock)
             {
-                if (watched) _watchedMap[id] = true; else _watchedMap.Remove(id);
-                if (_videoById.TryGetValue(id, out var v)) v.Watched = watched;
+                if (_videoById.TryGetValue(id, out var target) && applyCollection && !string.IsNullOrEmpty(target.CollectionId))
+                {
+                    foreach (var v in _videos.Where(x => x.CollectionId == target.CollectionId))
+                    {
+                        if (watched) _watchedMap[v.Id] = true; else _watchedMap.Remove(v.Id);
+                        v.Watched = watched;
+                        affected.Add(v.Id);
+                    }
+                }
+                else
+                {
+                    if (watched) _watchedMap[id] = true; else _watchedMap.Remove(id);
+                    if (_videoById.TryGetValue(id, out var v)) v.Watched = watched;
+                    affected.Add(id);
+                }
                 SaveStateLocked();
             }
             StateUpdated?.Invoke();
-            return Results.Json(new { ok = true });
+            return Results.Json(new { ok = true, affectedIds = affected });
         });
 
         app.MapPost("/api/favorite", async (HttpContext ctx) =>
@@ -788,44 +856,138 @@ public sealed class ServerCore
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var id = doc.RootElement.GetProperty("id").GetString() ?? "";
             var fav = doc.RootElement.GetProperty("favorite").GetBoolean();
+
+            var affected = new List<string>();
             lock (_stateLock)
             {
-                if (fav) _favoriteMap[id] = true; else _favoriteMap.Remove(id);
-                if (_videoById.TryGetValue(id, out var v)) v.Favorite = fav;
+                if (_videoById.TryGetValue(id, out var target) && !string.IsNullOrEmpty(target.CollectionId))
+                {
+                    foreach (var v in _videos.Where(x => x.CollectionId == target.CollectionId))
+                    {
+                        if (fav) _favoriteMap[v.Id] = true; else _favoriteMap.Remove(v.Id);
+                        v.Favorite = fav;
+                        affected.Add(v.Id);
+                    }
+                }
+                else
+                {
+                    if (fav) _favoriteMap[id] = true; else _favoriteMap.Remove(id);
+                    if (_videoById.TryGetValue(id, out var v)) v.Favorite = fav;
+                    affected.Add(id);
+                }
                 SaveStateLocked();
             }
-            return Results.Json(new { ok = true });
+            StateUpdated?.Invoke();
+            return Results.Json(new { ok = true, affectedIds = affected });
         });
 
         app.MapPost("/api/delete-one", async (HttpContext ctx) =>
         {
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var id = doc.RootElement.GetProperty("id").GetString() ?? "";
-            VideoItem? v;
-            lock (_stateLock) _videoById.TryGetValue(id, out v);
-            if (v == null) return Results.NotFound();
+            List<VideoItem> targets;
+            lock (_stateLock)
+            {
+                if (!_videoById.TryGetValue(id, out var target)) return Results.NotFound();
+                targets = !string.IsNullOrEmpty(target.CollectionId)
+                    ? _videos.Where(x => x.CollectionId == target.CollectionId).ToList()
+                    : [target];
+            }
 
-            var (ok, err) = await DeleteVideoItemAsync(v);
-            if (!ok) return Results.Json(new { ok = false, error = err });
+            var deletedIds = new List<string>();
+            var failed = new List<string>();
+            var localDirsByRoot = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            VideoItem? cloudColSample = null;
+            bool isCollection = targets.Count > 0 && !string.IsNullOrEmpty(targets[0].CollectionId);
+
+            foreach (var item in targets)
+            {
+                var (ok, err) = await DeleteVideoItemAsync(item);
+                if (ok)
+                {
+                    deletedIds.Add(item.Id);
+                    if (item.SourceType == "local" && isCollection && !string.IsNullOrEmpty(item.RootDir))
+                    {
+                        var dir = System.IO.Path.GetDirectoryName(item.FullPath);
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            if (!localDirsByRoot.TryGetValue(item.RootDir, out var set))
+                            {
+                                set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                localDirsByRoot[item.RootDir] = set;
+                            }
+                            set.Add(dir);
+                        }
+                    }
+                    else if (item.SourceType == "rclone" && isCollection && cloudColSample == null)
+                    {
+                        cloudColSample = item;
+                    }
+                }
+                else
+                {
+                    failed.Add($"{item.Name} ({err})");
+                }
+            }
+
+            if (failed.Count == 0 && isCollection)
+            {
+                foreach (var kv in localDirsByRoot)
+                {
+                    var colRoot = !string.IsNullOrEmpty(targets[0].CollectionDirRel)
+                        ? System.IO.Path.Combine(kv.Key, targets[0].CollectionDirRel.Replace('/', System.IO.Path.DirectorySeparatorChar))
+                        : null;
+                    CollectionHelper.CleanupEmptyLocalDirectories(kv.Value, kv.Key, colRoot);
+                }
+                if (cloudColSample != null)
+                    await Rclone.CleanupEmptyCloudDirsAsync(cloudColSample);
+            }
 
             lock (_stateLock)
             {
-                _watchedMap.Remove(id);
-                _favoriteMap.Remove(id);
+                foreach (var did in deletedIds)
+                {
+                    _watchedMap.Remove(did);
+                    _favoriteMap.Remove(did);
+                }
                 SaveStateLocked();
             }
             ScanLocalVideos();
-            return Results.Json(new { ok = true });
+
+            if (deletedIds.Count == 0 && failed.Count > 0)
+                return Results.Json(new { ok = false, error = string.Join("; ", failed), deletedIds, deletedCount = 0 });
+
+            return Results.Json(new { ok = true, deletedIds, deletedCount = deletedIds.Count, failedFiles = failed });
         });
 
         app.MapPost("/api/delete-watched", async () =>
         {
             List<VideoItem> targets;
-            lock (_stateLock) targets = _videos.Where(v => v.Watched && !v.Favorite).ToList();
+            lock (_stateLock)
+            {
+                var watchedColIds = new HashSet<string>();
+                var favColIds = new HashSet<string>();
+                foreach (var v in _videos)
+                {
+                    if (string.IsNullOrEmpty(v.CollectionId)) continue;
+                    if (v.Watched) watchedColIds.Add(v.CollectionId);
+                    if (v.Favorite) favColIds.Add(v.CollectionId);
+                }
+                watchedColIds.ExceptWith(favColIds);
+
+                targets = _videos.Where(v =>
+                    (string.IsNullOrEmpty(v.CollectionId) && v.Watched && !v.Favorite) ||
+                    (!string.IsNullOrEmpty(v.CollectionId) && watchedColIds.Contains(v.CollectionId))
+                ).ToList();
+            }
 
             int deleted = 0;
             long freed = 0;
+            var deletedIds = new List<string>();
             var failed = new List<string>();
+            var failedCols = new HashSet<string>();
+            var localColDirs = new Dictionary<string, (string RootDir, string ColDirRel, HashSet<string> Dirs)>();
+            var cloudColSamples = new Dictionary<string, VideoItem>();
 
             foreach (var v in targets)
             {
@@ -834,16 +996,60 @@ public sealed class ServerCore
                 {
                     deleted++;
                     freed += v.Size;
-                    lock (_stateLock) _watchedMap.Remove(v.Id);
+                    deletedIds.Add(v.Id);
+                    lock (_stateLock)
+                    {
+                        _watchedMap.Remove(v.Id);
+                        _favoriteMap.Remove(v.Id);
+                    }
+
+                    if (!string.IsNullOrEmpty(v.CollectionId))
+                    {
+                        if (v.SourceType == "local" && !string.IsNullOrEmpty(v.RootDir))
+                        {
+                            var dir = System.IO.Path.GetDirectoryName(v.FullPath);
+                            if (!string.IsNullOrEmpty(dir))
+                            {
+                                if (!localColDirs.TryGetValue(v.CollectionId, out var entry))
+                                {
+                                    entry = (v.RootDir, v.CollectionDirRel, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                                    localColDirs[v.CollectionId] = entry;
+                                }
+                                entry.Dirs.Add(dir);
+                            }
+                        }
+                        else if (v.SourceType == "rclone" && !cloudColSamples.ContainsKey(v.CollectionId))
+                        {
+                            cloudColSamples[v.CollectionId] = v;
+                        }
+                    }
                 }
                 else
                 {
                     failed.Add($"{v.Name} ({err})");
+                    if (!string.IsNullOrEmpty(v.CollectionId)) failedCols.Add(v.CollectionId);
                 }
             }
+
+            foreach (var kv in localColDirs)
+            {
+                if (!failedCols.Contains(kv.Key))
+                {
+                    var colRoot = !string.IsNullOrEmpty(kv.Value.ColDirRel)
+                        ? System.IO.Path.Combine(kv.Value.RootDir, kv.Value.ColDirRel.Replace('/', System.IO.Path.DirectorySeparatorChar))
+                        : null;
+                    CollectionHelper.CleanupEmptyLocalDirectories(kv.Value.Dirs, kv.Value.RootDir, colRoot);
+                }
+            }
+            foreach (var kv in cloudColSamples)
+            {
+                if (!failedCols.Contains(kv.Key))
+                    await Rclone.CleanupEmptyCloudDirsAsync(kv.Value);
+            }
+
             SaveState();
             ScanLocalVideos();
-            return Results.Json(new { ok = true, deletedCount = deleted, freedBytes = freed, failedFiles = failed });
+            return Results.Json(new { ok = true, deletedCount = deleted, deletedIds, freedBytes = freed, failedFiles = failed });
         });
 
         app.MapGet("/api/rescan", async (HttpContext ctx) =>
@@ -1001,6 +1207,27 @@ public sealed class ServerCore
             return Results.Json(new { ok = true });
         });
 
+        // External Subtitle Serving (Local + Rclone Cloud Proxy)
+        app.MapGet("/api/subtitle/{id}", async (HttpContext ctx, string id) =>
+        {
+            SubtitleItem? sub;
+            lock (_stateLock) _subtitleById.TryGetValue(id, out sub);
+            if (sub == null) { ctx.Response.StatusCode = 404; return; }
+
+            if (sub.SourceType == "rclone")
+            {
+                await Rclone.ProxySubtitleAsync(ctx, sub);
+                return;
+            }
+
+            if (!File.Exists(sub.FullPath)) { ctx.Response.StatusCode = 404; return; }
+            var ct = sub.Ext.Equals(".vtt", StringComparison.OrdinalIgnoreCase)
+                ? "text/vtt; charset=utf-8"
+                : "text/plain; charset=utf-8";
+            ctx.Response.Headers["Cache-Control"] = "public, max-age=3600";
+            await Results.File(sub.FullPath, ct).ExecuteAsync(ctx);
+        });
+
         // HTTP 206 Range Video Streaming (Local + Rclone VFS Proxy)
         app.MapMethods("/api/stream/{id}", ["GET", "HEAD"], async (HttpContext ctx, string id) =>
         {
@@ -1042,6 +1269,15 @@ public sealed class ServerCore
             try
             {
                 if (File.Exists(v.FullPath)) File.Delete(v.FullPath);
+                foreach (var sub in v.Subtitles)
+                {
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(sub.FullPath) && File.Exists(sub.FullPath))
+                            File.Delete(sub.FullPath);
+                    }
+                    catch { }
+                }
                 return (true, "");
             }
             catch (Exception ex)

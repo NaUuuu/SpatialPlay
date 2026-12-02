@@ -40,6 +40,22 @@ final class AppStore: ObservableObject {
     @Published var scrubDeltaSec: Double = 0
     @Published var smoothVideoIDs: Set<String> = []
     @Published var feedReloadToken: UUID = UUID()
+    @Published var jumpScrollToken: UUID = UUID()
+
+    // Subtitle State
+    @Published var subtitleStyle: SubtitleStyleSettings {
+        didSet {
+            if let data = try? JSONEncoder().encode(subtitleStyle) {
+                UserDefaults.standard.set(data, forKey: "sp_subtitleStyle")
+            }
+            onRequestSubtitleStyle?(subtitleStyle)
+        }
+    }
+    @Published var activeSubtitleTracks: [SubtitleTrackInfo] = []
+    @Published var currentSubtitleDelay: Double = 0
+    @Published var parsedExternalCues: [SubtitleCue] = []
+    private var subtitleDelays: [String: Double] = [:]
+    private var cueParseTask: Task<Void, Never>?
 
     // Persisted Preferences
     @Published var currentFilter: VideoFilter {
@@ -69,12 +85,21 @@ final class AppStore: ObservableObject {
     @Published var showControlSheet: Bool = false
     @Published var activeSheetTab: SheetTab = .controls
     @Published var showServerConnect: Bool = false
+    @Published var showCollectionSheet: Bool = false
+    @Published var showSubtitleSheet: Bool = false
+    @Published var showSubtitleSyncOverlay: Bool = false
     @Published var toastMessage: String? = nil
 
     private var sessionPlayedIDs: Set<String> = []
     private var toastTask: Task<Void, Never>?
     private var syncTimer: Timer?
+
+    // Player Command Closures wired by FeedPagerViewController
     var onRequestSeek: ((Double, Bool) -> Void)?
+    var onRequestSeekRelative: ((Double) -> Void)?
+    var onRequestSelectSubtitle: ((Int) -> Void)?
+    var onRequestSubtitleStyle: ((SubtitleStyleSettings) -> Void)?
+    var onRequestSubtitleDelay: ((Double) -> Void)?
 
     let api: APIClient
 
@@ -106,6 +131,17 @@ final class AppStore: ObservableObject {
 
         self.isCleanMode = UserDefaults.standard.bool(forKey: "sp_cleanMode")
 
+        if let styleData = UserDefaults.standard.data(forKey: "sp_subtitleStyle"),
+           let decoded = try? JSONDecoder().decode(SubtitleStyleSettings.self, from: styleData) {
+            self.subtitleStyle = decoded
+        } else {
+            self.subtitleStyle = .default
+        }
+
+        if let delayDict = UserDefaults.standard.dictionary(forKey: "sp_subDelays") as? [String: Double] {
+            self.subtitleDelays = delayDict
+        }
+
         if savedURL.isEmpty {
             self.showServerConnect = true
         }
@@ -116,12 +152,154 @@ final class AppStore: ObservableObject {
         return feedVideos[currentIndex]
     }
 
+    /// All videos that will be permanently deleted by `/api/delete-watched`:
+    /// standalone watched (non-favorite) videos + all episodes of any collection that has watched episode(s) and is NOT favorited.
     var cleanableWatchedVideos: [VideoItem] {
-        allVideos.filter { $0.watched && !$0.favorite }
+        var watchedColIds = Set<String>()
+        var favColIds = Set<String>()
+        for v in allVideos where v.isCollection {
+            if v.watched { watchedColIds.insert(v.safeCollectionId) }
+            if v.favorite { favColIds.insert(v.safeCollectionId) }
+        }
+        watchedColIds.subtract(favColIds)
+
+        return allVideos.filter { v in
+            if v.isCollection {
+                return watchedColIds.contains(v.safeCollectionId)
+            }
+            return v.watched && !v.favorite
+        }
+    }
+
+    /// Grouped UI entries for the Cleanup tab (each watched collection shown cleanly as one collection card).
+    var cleanableEntries: [CleanableEntry] {
+        let targets = cleanableWatchedVideos
+        var entries: [CleanableEntry] = []
+        var colGroups: [String: [VideoItem]] = [:]
+
+        for v in targets {
+            if v.isCollection {
+                colGroups[v.safeCollectionId, default: []].append(v)
+            } else {
+                entries.append(CleanableEntry(
+                    id: v.id,
+                    isCollection: false,
+                    title: v.name,
+                    subtitle: "\(v.badgeText) · \(v.formattedSize)",
+                    totalBytes: v.size,
+                    isCloud: v.isCloud,
+                    videoCount: 1,
+                    sampleVideoId: v.id,
+                    collectionId: ""
+                ))
+            }
+        }
+
+        for (cid, items) in colGroups {
+            guard let first = items.first else { continue }
+            let totalBytes = items.reduce(Int64(0)) { $0 + $1.size }
+            let kind = first.isSeries ? "剧集合集" : "文件夹合集"
+            entries.append(CleanableEntry(
+                id: "col_\(cid)",
+                isCollection: true,
+                title: first.safeCollectionName,
+                subtitle: "\(kind) · 共 \(items.count) 集 · \(first.badgeText)",
+                totalBytes: totalBytes,
+                isCloud: first.isCloud,
+                videoCount: items.count,
+                sampleVideoId: first.id,
+                collectionId: cid
+            ))
+        }
+
+        return entries.sorted { $0.totalBytes > $1.totalBytes }
     }
 
     var cleanableWatchedBytes: Int64 {
         cleanableWatchedVideos.reduce(0) { $0 + $1.size }
+    }
+
+    func episodesForCurrentCollection() -> [VideoItem] {
+        guard let cur = currentVideo, cur.isCollection else { return [] }
+        let cid = cur.safeCollectionId
+        return allVideos
+            .filter { $0.safeCollectionId == cid }
+            .sorted { Self.compareEpisodeOrder($0, $1) }
+    }
+
+    private static func compareEpisodeOrder(_ a: VideoItem, _ b: VideoItem) -> Bool {
+        let sa = a.seasonOrder ?? 0
+        let sb = b.seasonOrder ?? 0
+        if sa != sb { return sa < sb }
+        let la = a.safeSeasonLabel
+        let lb = b.safeSeasonLabel
+        if la != lb { return la.localizedStandardCompare(lb) == .orderedAscending }
+        let ea = a.episodeIndex ?? 0
+        let eb = b.episodeIndex ?? 0
+        if ea != eb { return ea < eb }
+        return a.name.localizedStandardCompare(b.name) == .orderedAscending
+    }
+
+    func savedDelay(for video: VideoItem?) -> Double {
+        guard let video else { return 0 }
+        if let vDelay = subtitleDelays[video.id] { return vDelay }
+        if video.isCollection, let cDelay = subtitleDelays["col:\(video.safeCollectionId)"] { return cDelay }
+        return 0
+    }
+
+    func setCurrentSubtitleDelay(_ newDelay: Double, persistToCollection: Bool = false) {
+        let rounded = (newDelay * 100.0).rounded() / 100.0
+        currentSubtitleDelay = rounded
+        if let v = currentVideo {
+            subtitleDelays[v.id] = rounded
+            if persistToCollection && v.isCollection {
+                subtitleDelays["col:\(v.safeCollectionId)"] = rounded
+            }
+            UserDefaults.standard.set(subtitleDelays, forKey: "sp_subDelays")
+        }
+        onRequestSubtitleDelay?(rounded)
+    }
+
+    func selectSubtitleTrack(sid: Int) {
+        onRequestSelectSubtitle?(sid)
+    }
+
+    func seekRelative(_ delta: Double) {
+        onRequestSeekRelative?(delta)
+    }
+
+    func prepareSubtitlesForCurrentVideo() {
+        let v = currentVideo
+        currentSubtitleDelay = savedDelay(for: v)
+        activeSubtitleTracks = []
+        parsedExternalCues = []
+        cueParseTask?.cancel()
+
+        guard let v, !v.externalSubtitles.isEmpty else { return }
+        let firstSub = v.externalSubtitles[0]
+        loadExternalCues(for: firstSub)
+    }
+
+    func loadExternalCues(for sub: SubtitleItem) {
+        cueParseTask?.cancel()
+        guard let url = api.subtitleURL(for: sub) else {
+            parsedExternalCues = []
+            return
+        }
+        cueParseTask = Task {
+            do {
+                let text = try await api.fetchSubtitleText(url: url)
+                guard !Task.isCancelled else { return }
+                let cues = SubtitleParser.parse(text: text, ext: sub.ext)
+                await MainActor.run {
+                    self.parsedExternalCues = cues
+                }
+            } catch {
+                await MainActor.run {
+                    self.parsedExternalCues = []
+                }
+            }
+        }
     }
 
     func startPeriodicSync() {
@@ -212,8 +390,12 @@ final class AppStore: ObservableObject {
         rebuildFeed(resetIndex: resetFeed)
     }
 
+    /// Collection-aware feed builder:
+    /// - Collections act as atomic units alongside standalone videos when shuffling or sorting!
+    /// - Inside each collection, episodes are strictly ordered (Season 1 Ep 1 -> ... -> Season 0 / SP last),
+    ///   so swiping plays through the whole collection sequentially before advancing to the next video/collection.
     func rebuildFeed(resetIndex: Bool) {
-        var list = allVideos.filter { v in
+        var filtered = allVideos.filter { v in
             switch currentFilter {
             case .unwatched: return !v.watched
             case .favorite: return v.favorite
@@ -223,19 +405,41 @@ final class AppStore: ObservableObject {
         }
 
         if forbidRepeat && currentFilter != .favorite && currentFilter != .watched {
-            list.removeAll { sessionPlayedIDs.contains($0.id) }
+            filtered.removeAll { sessionPlayedIDs.contains($0.id) }
+        }
+
+        struct FeedUnit {
+            var videos: [VideoItem]
+            var modTime: Int64
+        }
+
+        var units: [FeedUnit] = []
+        var colBuckets: [String: [VideoItem]] = [:]
+
+        for v in filtered {
+            if v.isCollection {
+                colBuckets[v.safeCollectionId, default: []].append(v)
+            } else {
+                units.append(FeedUnit(videos: [v], modTime: v.modTime))
+            }
+        }
+
+        for (_, bucket) in colBuckets {
+            let ordered = bucket.sorted { Self.compareEpisodeOrder($0, $1) }
+            let maxMod = ordered.map(\.modTime).max() ?? 0
+            units.append(FeedUnit(videos: ordered, modTime: maxMod))
         }
 
         switch playOrder {
         case .random:
-            list.shuffle()
+            units.shuffle()
         case .newest:
-            list.sort { $0.modTime > $1.modTime }
+            units.sort { $0.modTime > $1.modTime }
         case .oldest:
-            list.sort { $0.modTime < $1.modTime }
+            units.sort { $0.modTime < $1.modTime }
         }
 
-        feedVideos = list
+        feedVideos = units.flatMap(\.videos)
         if resetIndex {
             currentIndex = 0
         } else if currentIndex >= feedVideos.count {
@@ -248,8 +452,39 @@ final class AppStore: ObservableObject {
         bufferPercent = 0
         cacheSpeedBytesPerSec = 0
         bufferedDuration = 0
+        prepareSubtitlesForCurrentVideo()
         feedReloadToken = UUID()
         prefetchNextCloudVideo()
+    }
+
+    func jumpToVideo(_ video: VideoItem) {
+        if let idx = feedVideos.firstIndex(where: { $0.id == video.id }) {
+            currentIndex = idx
+            currentTime = 0
+            duration = video.duration
+            isPaused = false
+            isBuffering = true
+            bufferPercent = 0
+            bufferedDuration = 0
+            prepareSubtitlesForCurrentVideo()
+            jumpScrollToken = UUID()
+            prefetchNextCloudVideo()
+        } else {
+            // Video wasn't in the current filtered feed (e.g. watched episode picked while in .unwatched):
+            // insert this episode cleanly right after current position and jump to it.
+            let insertAt = min(feedVideos.count, max(0, currentIndex))
+            feedVideos.insert(video, at: insertAt)
+            currentIndex = insertAt
+            currentTime = 0
+            duration = video.duration
+            isPaused = false
+            isBuffering = true
+            bufferPercent = 0
+            bufferedDuration = 0
+            prepareSubtitlesForCurrentVideo()
+            feedReloadToken = UUID()
+            prefetchNextCloudVideo()
+        }
     }
 
     func prefetchNextCloudVideo() {
@@ -271,7 +506,8 @@ final class AppStore: ObservableObject {
             let prev = feedVideos[oldIndex]
             sessionPlayedIDs.insert(prev.id)
             if !prev.watched {
-                markWatched(id: prev.id, watched: true)
+                // Swipe marks ONLY the single episode watched so remaining collection episodes keep playing
+                markWatched(id: prev.id, watched: true, applyCollection: false)
             }
         }
         currentIndex = newIndex
@@ -281,26 +517,46 @@ final class AppStore: ObservableObject {
         isBuffering = currentVideo != nil
         bufferPercent = 0
         bufferedDuration = 0
+        prepareSubtitlesForCurrentVideo()
         prefetchNextCloudVideo()
     }
 
-    func markWatched(id: String, watched: Bool) {
-        if let idx = allVideos.firstIndex(where: { $0.id == id }) {
-            allVideos[idx].watched = watched
+    func markWatched(id: String, watched: Bool, applyCollection: Bool = false) {
+        let targetColId: String? = applyCollection
+            ? (allVideos.first(where: { $0.id == id })?.collectionId)
+            : nil
+
+        if let cid = targetColId, !cid.isEmpty {
+            for i in allVideos.indices where allVideos[i].safeCollectionId == cid {
+                allVideos[i].watched = watched
+            }
+            for i in feedVideos.indices where feedVideos[i].safeCollectionId == cid {
+                feedVideos[i].watched = watched
+            }
+        } else {
+            if let idx = allVideos.firstIndex(where: { $0.id == id }) {
+                allVideos[idx].watched = watched
+            }
+            if let idx = feedVideos.firstIndex(where: { $0.id == id }) {
+                feedVideos[idx].watched = watched
+            }
         }
-        if let idx = feedVideos.firstIndex(where: { $0.id == id }) {
-            feedVideos[idx].watched = watched
-        }
+
         Task {
-            try? await api.markWatched(id: id, watched: watched)
+            _ = try? await api.markWatched(id: id, watched: watched, applyCollection: applyCollection)
         }
     }
 
     func toggleCurrentWatched() {
         guard let v = currentVideo else { return }
         Haptics.light()
-        markWatched(id: v.id, watched: !v.watched)
-        showToast(!v.watched ? "已标记为已看" : "已恢复为未看")
+        let next = !v.watched
+        markWatched(id: v.id, watched: next, applyCollection: v.isCollection)
+        if v.isCollection {
+            showToast(next ? "已将整个合集标为已看" : "已将整个合集恢复为未看")
+        } else {
+            showToast(next ? "已标记为已看" : "已恢复为未看")
+        }
     }
 
     func toggleCurrentFavorite(forceFavorite: Bool = false) {
@@ -308,15 +564,29 @@ final class AppStore: ObservableObject {
         let target = forceFavorite ? true : !v.favorite
         if target == v.favorite { return }
         Haptics.medium()
-        if let idx = allVideos.firstIndex(where: { $0.id == v.id }) {
-            allVideos[idx].favorite = target
+
+        if v.isCollection {
+            let cid = v.safeCollectionId
+            for i in allVideos.indices where allVideos[i].safeCollectionId == cid {
+                allVideos[i].favorite = target
+            }
+            for i in feedVideos.indices where feedVideos[i].safeCollectionId == cid {
+                feedVideos[i].favorite = target
+            }
+            let cnt = v.collectionCount ?? episodesForCurrentCollection().count
+            showToast(target ? "已收藏整个合集（\(cnt) 集）" : "已取消收藏整个合集")
+        } else {
+            if let idx = allVideos.firstIndex(where: { $0.id == v.id }) {
+                allVideos[idx].favorite = target
+            }
+            if let idx = feedVideos.firstIndex(where: { $0.id == v.id }) {
+                feedVideos[idx].favorite = target
+            }
+            showToast(target ? "已收藏保护" : "已取消收藏")
         }
-        if let idx = feedVideos.firstIndex(where: { $0.id == v.id }) {
-            feedVideos[idx].favorite = target
-        }
-        showToast(target ? "已收藏保护" : "已取消收藏")
+
         Task {
-            try? await api.markFavorite(id: v.id, favorite: target)
+            _ = try? await api.markFavorite(id: v.id, favorite: target)
         }
     }
 
@@ -372,15 +642,30 @@ final class AppStore: ObservableObject {
                 showToast("删除失败: \(res.error ?? "未知错误")")
                 return
             }
-            allVideos.removeAll { $0.id == v.id }
-            feedVideos.removeAll { $0.id == v.id }
+            let deletedSet: Set<String>
+            if let ids = res.deletedIds, !ids.isEmpty {
+                deletedSet = Set(ids)
+            } else if v.isCollection {
+                deletedSet = Set(allVideos.filter { $0.safeCollectionId == v.safeCollectionId }.map(\.id))
+            } else {
+                deletedSet = [v.id]
+            }
+
+            allVideos.removeAll { deletedSet.contains($0.id) }
+            feedVideos.removeAll { deletedSet.contains($0.id) }
             if currentIndex >= feedVideos.count {
                 currentIndex = max(0, feedVideos.count - 1)
             }
+            prepareSubtitlesForCurrentVideo()
             feedReloadToken = UUID()
             showControlSheet = false
+            showCollectionSheet = false
             Haptics.success()
-            showToast(v.isCloud ? "已删除网盘源文件" : "已永久删除本地文件")
+            if v.isCollection {
+                showToast("已删除整个合集（共 \(deletedSet.count) 集并清理空目录）")
+            } else {
+                showToast(v.isCloud ? "已删除网盘源文件" : "已永久删除本地文件")
+            }
         } catch {
             showToast("删除请求失败")
         }
