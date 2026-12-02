@@ -37,6 +37,7 @@ public sealed class VideoItem
     [JsonPropertyName("favorite")] public bool Favorite { get; set; }
     [JsonPropertyName("needsHls")] public bool NeedsHls { get; set; }
     [JsonPropertyName("duration")] public double Duration { get; set; }
+    [JsonPropertyName("progress")] public double Progress { get; set; }
 
     // Collection & TV Series metadata
     [JsonPropertyName("collectionId")] public string CollectionId { get; set; } = "";
@@ -102,12 +103,21 @@ public sealed class RcloneUpdaterStatus
     [JsonPropertyName("lastError")] public string LastError { get; set; } = "";
 }
 
+public sealed class CollectionProgressEntry
+{
+    [JsonPropertyName("videoId")] public string VideoId { get; set; } = "";
+    [JsonPropertyName("position")] public double Position { get; set; }
+    [JsonPropertyName("updatedAt")] public long UpdatedAt { get; set; }
+}
+
 public sealed class PersistedState
 {
     [JsonPropertyName("rootDir")] public string? RootDir { get; set; }
     [JsonPropertyName("rootDirs")] public List<string>? RootDirs { get; set; }
     [JsonPropertyName("watched")] public Dictionary<string, bool>? Watched { get; set; }
     [JsonPropertyName("favorites")] public Dictionary<string, bool>? Favorites { get; set; }
+    [JsonPropertyName("progress")] public Dictionary<string, double>? Progress { get; set; }
+    [JsonPropertyName("collectionProgress")] public Dictionary<string, CollectionProgressEntry>? CollectionProgress { get; set; }
     [JsonPropertyName("rcloneConfigs")] public List<RcloneConfig>? RcloneConfigs { get; set; }
     [JsonPropertyName("rcloneSources")] public List<RcloneSource>? RcloneSources { get; set; }
     [JsonPropertyName("rcloneAutoUpdate")] public bool? RcloneAutoUpdate { get; set; }

@@ -1171,11 +1171,15 @@
   const SVG_PLAY = '<svg class="g-icon" style="width:30px;height:30px;margin-left:3px;fill:rgba(255,255,255,0.92);" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
 
   let allVideos = [];
+  let collectionProgress = {};
   let rootDirs = [];
   let rcloneConfigs = [];
   let rcloneSources = [];
   let feedVideos = [];
   let currentIndex = 0;
+  let activeViewStartAt = Date.now();
+  let lastProgressSentAt = 0;
+  let userSoughtCurrent = false;
   let currentFilter = localStorage.getItem('sp_filter') || 'unwatched';
   let playOrder = localStorage.getItem('sp_playOrder') || 'random';
   let forbidRepeat = localStorage.getItem('sp_forbidRepeat') !== '0';
@@ -1217,13 +1221,22 @@
       }
     });
 
+    video.addEventListener('play', () => {
+      if (Number(video.dataset.slideIndex) !== currentIndex) {
+        video.muted = true;
+        video.pause();
+      }
+    });
+
     video.addEventListener('timeupdate', () => {
       const i = Number(video.dataset.slideIndex);
       if (i === currentIndex && !isDragging) {
         const item = feedVideos[i];
-        updateProgressUI(video.currentTime, video.duration || (item && item.duration) || 0);
+        const dur = video.duration || (item && item.duration) || 0;
+        updateProgressUI(video.currentTime, dur);
         updateBufferedBar(video);
         if (video.readyState >= 3) setLoadingHUD(false);
+        if (item) recordProgress(item, video.currentTime, dur, false);
       }
     });
 
@@ -1250,6 +1263,13 @@
 
     video.addEventListener('loadedmetadata', () => {
       const i = Number(video.dataset.slideIndex);
+      const pending = parseFloat(video.dataset.pendingResume || '0');
+      if (pending >= 5 && video.duration && isFinite(video.duration) && video.duration >= 60 && pending < video.duration - 10) {
+        video.dataset.pendingResume = '0';
+        try { video.currentTime = pending; } catch (_) {}
+      } else {
+        video.dataset.pendingResume = '0';
+      }
       if (i === currentIndex) {
         const item = feedVideos[i];
         updateProgressUI(video.currentTime, video.duration || (item && item.duration) || 0);
@@ -1331,7 +1351,8 @@
     setupGlobalGestures();
     setInterval(syncNewVideos, 4000);
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) syncNewVideos();
+      if (document.hidden) flushCurrentProgress();
+      else syncNewVideos();
     });
     if (location.hash === '#cloud') {
       openSheet('sources');
@@ -1344,6 +1365,7 @@
       const res = await fetch('/api/videos?t=' + Date.now() + (quick ? '&quick=1' : ''), { cache: 'no-store' });
       const data = await res.json();
       allVideos = data.videos || [];
+      collectionProgress = data.collectionProgress || {};
       rootDirs = data.rootDirs || [];
       rcloneConfigs = data.rcloneConfigs || [];
       rcloneSources = data.rcloneSources || [];
@@ -1420,10 +1442,16 @@
         units.push({ videos: [v], modTime: v.modTime || 0 });
       }
     }
-    for (const [, bucket] of colMap) {
+    for (const [cid, bucket] of colMap) {
       bucket.sort(compareEpisodes);
-      const maxMod = bucket.reduce((m, x) => Math.max(m, x.modTime || 0), 0);
-      units.push({ videos: bucket, modTime: maxMod });
+      const cp = collectionProgress[cid];
+      let slice = bucket;
+      if (cp && cp.videoId) {
+        const rIdx = bucket.findIndex(x => x.id === cp.videoId);
+        if (rIdx > 0) slice = bucket.slice(rIdx);
+      }
+      const maxMod = slice.reduce((m, x) => Math.max(m, x.modTime || 0), 0);
+      units.push({ videos: slice, modTime: maxMod });
     }
 
     let orderedUnits = units;
@@ -1483,11 +1511,77 @@
     return { src: `/api/stream/${item.id}`, hls: false };
   }
 
+  function getResumePos(item) {
+    if (!item) return 0;
+    const dur = item.duration || 0;
+    if (dur > 0 && dur < 60) return 0;
+    let p = item.progress || 0;
+    if (p < 5 && item.collectionId && collectionProgress[item.collectionId] && collectionProgress[item.collectionId].videoId === item.id) {
+      p = collectionProgress[item.collectionId].position || 0;
+    }
+    if (p < 5) return 0;
+    if (dur > 0 && (p >= dur - 10 || p / dur >= 0.95)) return 0;
+    return p;
+  }
+
+  function recordProgress(item, pos, dur, force) {
+    if (!item || !isFinite(pos) || pos < 0) return;
+    if (dur > 0 && dur < 60) return;
+    if (dur <= 0 && pos < 15) return;
+
+    const watchedSec = (Date.now() - activeViewStartAt) / 1000;
+    const finished = dur > 0 && (pos >= dur - 10 || pos / dur >= 0.95);
+    if (finished) {
+      const had = (item.progress || 0) > 0 || (item.collectionId && collectionProgress[item.collectionId] && collectionProgress[item.collectionId].videoId === item.id);
+      if (had || force) {
+        item.progress = 0;
+        const orig = allVideos.find(v => v.id === item.id);
+        if (orig) orig.progress = 0;
+        if (item.collectionId) {
+          const nextEp = allVideos.find(v => v.collectionId === item.collectionId && v.episodeIndex === (item.episodeIndex || 0) + 1);
+          if (nextEp) collectionProgress[item.collectionId] = { videoId: nextEp.id, position: 0, updatedAt: Math.floor(Date.now() / 1000) };
+          else delete collectionProgress[item.collectionId];
+        }
+        lastProgressSentAt = Date.now();
+        fetch('/api/progress', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: item.id, position: pos, duration: dur, watchSeconds: watchedSec, clear: false })
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    if (!userSoughtCurrent && watchedSec < 6) return;
+    if (pos < 5) return;
+    if (!force && Date.now() - lastProgressSentAt < 5000) return;
+
+    lastProgressSentAt = Date.now();
+    const rounded = Math.round(pos * 10) / 10;
+    item.progress = rounded;
+    const orig = allVideos.find(v => v.id === item.id);
+    if (orig) orig.progress = rounded;
+    if (item.collectionId) {
+      collectionProgress[item.collectionId] = { videoId: item.id, position: rounded, updatedAt: Math.floor(Date.now() / 1000) };
+    }
+    fetch('/api/progress', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: item.id, position: rounded, duration: dur, watchSeconds: watchedSec, clear: false })
+    }).catch(() => {});
+  }
+
+  function flushCurrentProgress() {
+    const item = feedVideos[currentIndex];
+    const v = getActiveVideo();
+    if (!item || !v) return;
+    recordProgress(item, v.currentTime || 0, v.duration || item.duration || 0, true);
+  }
+
   function bindVideoToSlide(poolIdx, slideIdx) {
     const video = videoPool[poolIdx];
     const item = feedVideos[slideIdx];
     const slide = feedEl.children[slideIdx];
     if (!item || !slide) {
+      video.muted = true;
       video.pause();
       if (video.parentNode) video.parentNode.removeChild(video);
       video.dataset.slideIndex = '-1';
@@ -1500,12 +1594,13 @@
       slide.insertBefore(video, slide.firstChild);
     }
     video.dataset.slideIndex = String(slideIdx);
-    video.muted = isMuted;
+    video.muted = (slideIdx === currentIndex) ? isMuted : true;
 
     if (!same) {
       video.dataset.videoId = item.id;
       video.dataset.streamSrc = src;
       video.dataset.hlsFallback = hls ? '1' : '0';
+      video.dataset.pendingResume = String(getResumePos(item));
       video.src = src;
       attachExternalSubtitle(video, item);
       video.load();
@@ -1567,11 +1662,24 @@
   function activateSlide(idx, markPreviousWatched) {
     if (feedVideos.length === 0) return;
     const prevItem = feedVideos[currentIndex];
-    if (markPreviousWatched && prevItem && idx !== currentIndex) {
-      markWatched(prevItem.id, true);
-      sessionPlayedIds.add(prevItem.id);
+    if (prevItem && idx !== currentIndex) {
+      flushCurrentProgress();
+      if (markPreviousWatched) {
+        markWatched(prevItem.id, true);
+        sessionPlayedIds.add(prevItem.id);
+      }
     }
     currentIndex = Math.max(0, Math.min(idx, feedVideos.length - 1));
+    activeViewStartAt = Date.now();
+    lastProgressSentAt = 0;
+    userSoughtCurrent = false;
+
+    videoPool.forEach(v => {
+      if (Number(v.dataset.slideIndex) !== currentIndex) {
+        v.muted = true;
+        v.pause();
+      }
+    });
 
     const prevIdx = currentIndex - 1;
     const nextIdx = currentIndex + 1;
@@ -1598,9 +1706,16 @@
           if (badge) badge.classList.remove('show');
         }
       } else {
+        v.muted = true;
         v.pause();
       }
     });
+
+    const curItem = feedVideos[currentIndex];
+    const rPos = getResumePos(curItem);
+    if (rPos >= 5) {
+      showToast(curItem.collectionId ? `合集续播 · 第 ${curItem.episodeIndex || 1} 集 ${formatTime(rPos)}` : `已续播至 ${formatTime(rPos)}`);
+    }
 
     updateCurrentHUD();
   }
@@ -1712,6 +1827,7 @@
       const isCloud = item && item.sourceType === 'rclone';
       if (final || (!isCloud && now - lastSeekCall > 130)) {
         lastSeekCall = now;
+        if (final) userSoughtCurrent = true;
         if (final && isCloud) setLoadingHUD(true, 0);
         try { v.currentTime = target; } catch (_) {}
       }
@@ -1905,13 +2021,16 @@
       if (badge) badge.classList.remove('show');
     } else {
       v.pause();
+      flushCurrentProgress();
       if (badge) badge.classList.add('show');
     }
   }
 
   function toggleMute() {
     isMuted = !isMuted;
-    videoPool.forEach(v => { v.muted = isMuted; });
+    videoPool.forEach(v => {
+      v.muted = (Number(v.dataset.slideIndex) === currentIndex) ? isMuted : true;
+    });
     const v = getActiveVideo();
     if (v && v.paused) v.play().catch(() => {});
     updateMuteUI();

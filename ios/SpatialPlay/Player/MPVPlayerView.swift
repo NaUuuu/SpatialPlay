@@ -137,7 +137,8 @@ private final class MPVCore: @unchecked Sendable {
         fillMode: VideoFillMode,
         externalSubs: [(url: String, label: String)],
         subStyle: SubtitleStyleSettings,
-        subDelay: Double
+        subDelay: Double,
+        startPosition: Double = 0
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -156,7 +157,8 @@ private final class MPVCore: @unchecked Sendable {
             }
             guard let handle = self.mpv, !self.destroyed else { return }
 
-            var muteFlag: Int32 = muted ? 1 : 0
+            // Strict Single-Audio-Owner guard: inactive/preloaded slots MUST be both muted AND paused!
+            var muteFlag: Int32 = (!active || muted) ? 1 : 0
             mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
 
             var pauseFlag: Int32 = active ? 0 : 1
@@ -170,13 +172,18 @@ private final class MPVCore: @unchecked Sendable {
             var delayVal = subDelay
             mpv_set_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &delayVal)
 
-            self.cachedPosition = 0
+            self.cachedPosition = startPosition > 0 ? startPosition : 0
             self.cachedDuration = 0
             self.isBufferingState = active
             self.bufferPercent = 0
             self.bufferedDurationSec = 0
             self.emitBufferingUpdate()
-            self.sendCommand(handle, ["loadfile", urlString, "replace"])
+            if startPosition >= 1.0 {
+                let startOpt = String(format: "start=%.2f", startPosition)
+                self.sendCommand(handle, ["loadfile", urlString, "replace", "-1", startOpt])
+            } else {
+                self.sendCommand(handle, ["loadfile", urlString, "replace"])
+            }
         }
     }
 
@@ -186,6 +193,11 @@ private final class MPVCore: @unchecked Sendable {
             self.active = false
             self.currentURLString = nil
             self.externalSubtitles = []
+            var muteFlag: Int32 = 1
+            mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+            var pauseFlag: Int32 = 1
+            mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
+            self.isPausedState = true
             self.sendCommand(handle, ["stop"])
         }
     }
@@ -198,12 +210,16 @@ private final class MPVCore: @unchecked Sendable {
             self.currentRate = rate
             self.currentSubStyle = subStyle
             self.currentSubDelay = subDelay
+
+            // Always mute immediately when deactivating so swiped-away cells can NEVER bleed audio!
+            var muteFlag: Int32 = (!isActive || muted) ? 1 : 0
+            mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+
             var pauseFlag: Int32 = isActive ? 0 : 1
             mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
             self.isPausedState = !isActive
+
             if isActive {
-                var muteFlag: Int32 = muted ? 1 : 0
-                mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
                 var spd = rate
                 mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &spd)
                 self.applySubStyleLocked(handle, style: subStyle)
@@ -232,7 +248,8 @@ private final class MPVCore: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.currentMuted = muted
-            var flag: Int32 = muted ? 1 : 0
+            // Never unmute an inactive background cell!
+            var flag: Int32 = (!self.active || muted) ? 1 : 0
             mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
         }
     }
@@ -420,7 +437,7 @@ private final class MPVCore: @unchecked Sendable {
             self.initHandle(wid: newWID)
             guard let newHandle = self.mpv, !self.destroyed else { return }
 
-            var muteFlag: Int32 = self.currentMuted ? 1 : 0
+            var muteFlag: Int32 = (!self.active || self.currentMuted) ? 1 : 0
             mpv_set_property(newHandle, "mute", MPV_FORMAT_FLAG, &muteFlag)
 
             var panscan: Double = (self.currentFillMode == .fill) ? 1.0 : 0.0
@@ -542,11 +559,26 @@ private final class MPVCore: @unchecked Sendable {
 
                 switch event.event_id {
                 case MPV_EVENT_START_FILE, MPV_EVENT_SEEK:
+                    if !self.active {
+                        var m: Int32 = 1; var p: Int32 = 1
+                        mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &m)
+                        mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &p)
+                    }
                     self.isBufferingState = true
                     self.emitBufferingUpdate()
                 case MPV_EVENT_FILE_LOADED:
+                    if !self.active {
+                        var m: Int32 = 1; var p: Int32 = 1
+                        mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &m)
+                        mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &p)
+                    }
                     self.mountExternalSubtitlesLocked(handle)
                 case MPV_EVENT_PLAYBACK_RESTART:
+                    if !self.active {
+                        var m: Int32 = 1; var p: Int32 = 1
+                        mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &m)
+                        mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &p)
+                    }
                     self.isBufferingState = false
                     self.bufferPercent = 100
                     self.emitBufferingUpdate()
@@ -628,6 +660,18 @@ private final class MPVCore: @unchecked Sendable {
 /// - Primary engine: `libmpv` (MPVKit) with MoltenVK + Apple VideoToolbox hardware decoding + native libass subtitles.
 /// - Secondary engine: Apple `AVPlayer` for 1080p HLS smooth transcode mode (or Simulator).
 final class VideoSurfaceContainerView: UIView {
+    /// Global weak registry guaranteeing the Single-Audio-Owner invariant:
+    /// at most ONE VideoSurfaceContainerView may ever be unmuted & playing at any moment.
+    private static let liveInstances = NSHashTable<VideoSurfaceContainerView>.weakObjects()
+
+    static func silenceAllExcept(_ activeContainer: VideoSurfaceContainerView?) {
+        for instance in liveInstances.allObjects {
+            if instance !== activeContainer {
+                instance.setActive(false)
+            }
+        }
+    }
+
     var onTimeUpdate: ((Double, Double) -> Void)? {
         didSet {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
@@ -679,6 +723,7 @@ final class VideoSurfaceContainerView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        Self.liveInstances.add(self)
         backgroundColor = .black
         clipsToBounds = true
 
@@ -736,7 +781,8 @@ final class VideoSurfaceContainerView: UIView {
         fillMode: VideoFillMode,
         externalSubtitles: [(url: String, label: String)] = [],
         subStyle: SubtitleStyleSettings = .default,
-        subDelay: Double = 0
+        subDelay: Double = 0,
+        startPosition: Double = 0
     ) {
         desiredMuted = muted
         desiredFillMode = fillMode
@@ -768,7 +814,7 @@ final class VideoSurfaceContainerView: UIView {
             mpvCore.teardown()
             metalView.isHidden = true
             #endif
-            loadWithAVPlayer(url: url)
+            loadWithAVPlayer(url: url, startPosition: startPosition)
         } else {
             teardownAVPlayer()
             #if canImport(Libmpv) && !targetEnvironment(simulator)
@@ -783,7 +829,8 @@ final class VideoSurfaceContainerView: UIView {
                 fillMode: fillMode,
                 externalSubs: externalSubtitles,
                 subStyle: subStyle,
-                subDelay: subDelay
+                subDelay: subDelay,
+                startPosition: startPosition
             )
             #endif
         }
@@ -806,11 +853,12 @@ final class VideoSurfaceContainerView: UIView {
                 player.isMuted = desiredMuted
                 player.rate = Float(desiredRate)
             } else {
+                player.isMuted = true
                 player.pause()
             }
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvCore.setActive(active, muted: desiredMuted, rate: desiredRate, subStyle: desiredSubStyle, subDelay: desiredSubDelay)
+            mpvCore.setActive(active, muted: active ? desiredMuted : true, rate: desiredRate, subStyle: desiredSubStyle, subDelay: desiredSubDelay)
             #endif
         }
     }
@@ -841,10 +889,10 @@ final class VideoSurfaceContainerView: UIView {
     func setMuted(_ muted: Bool) {
         desiredMuted = muted
         if usingAVPlayer {
-            avPlayer?.isMuted = muted
+            avPlayer?.isMuted = isActiveSlot ? muted : true
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvCore.setMuted(muted)
+            mpvCore.setMuted(isActiveSlot ? muted : true)
             #endif
         }
     }
@@ -923,13 +971,13 @@ final class VideoSurfaceContainerView: UIView {
         #endif
     }
 
-    private func loadWithAVPlayer(url: URL) {
+    private func loadWithAVPlayer(url: URL, startPosition: Double = 0) {
         teardownAVPlayer()
 
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = 12
         let player = AVPlayer(playerItem: item)
-        player.isMuted = desiredMuted
+        player.isMuted = isActiveSlot ? desiredMuted : true
         player.automaticallyWaitsToMinimizeStalling = true
 
         let layer = AVPlayerLayer(player: player)
@@ -945,7 +993,8 @@ final class VideoSurfaceContainerView: UIView {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak player] _ in
+        ) { [weak self, weak player] _ in
+            guard let self, self.isActiveSlot else { return }
             player?.seek(to: .zero)
             player?.play()
         }
@@ -962,7 +1011,14 @@ final class VideoSurfaceContainerView: UIView {
             }
         }
 
-        if isActiveSlot {
+        if startPosition >= 1.0 {
+            let cm = CMTime(seconds: startPosition, preferredTimescale: 600)
+            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] _ in
+                guard let self, self.isActiveSlot else { return }
+                player?.isMuted = self.desiredMuted
+                player?.play()
+            }
+        } else if isActiveSlot {
             player.play()
         }
     }

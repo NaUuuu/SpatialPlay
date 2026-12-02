@@ -88,6 +88,20 @@ final class APIClient {
         return try await get("/api/videos" + q)
     }
 
+    func saveProgress(id: String, position: Double, duration: Double, watchSeconds: Double, clear: Bool = false) async throws {
+        struct Payload: Encodable {
+            let id: String
+            let position: Double
+            let duration: Double
+            let watchSeconds: Double
+            let clear: Bool
+        }
+        let _: SimpleOKResponse = try await post(
+            "/api/progress",
+            body: Payload(id: id, position: position, duration: duration, watchSeconds: watchSeconds, clear: clear)
+        )
+    }
+
     func markWatched(id: String, watched: Bool, applyCollection: Bool = false) async throws -> SimpleOKResponse {
         struct Payload: Encodable { let id: String; let watched: Bool; let applyCollection: Bool }
         return try await post("/api/watched", body: Payload(id: id, watched: watched, applyCollection: applyCollection))

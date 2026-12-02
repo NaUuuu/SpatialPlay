@@ -54,6 +54,8 @@ public sealed class ServerCore
     private List<string> _rootDirs = new();
     private Dictionary<string, bool> _watchedMap = new();
     private Dictionary<string, bool> _favoriteMap = new();
+    private Dictionary<string, double> _progressMap = new();
+    private Dictionary<string, CollectionProgressEntry> _collectionProgressMap = new();
     private List<RcloneConfig> _rcloneConfigs = new();
     private List<RcloneSource> _rcloneSources = new();
     private bool _rcloneAutoUpdate = true;
@@ -448,6 +450,8 @@ public sealed class ServerCore
 
                 if (saved.Watched != null) _watchedMap = saved.Watched;
                 if (saved.Favorites != null) _favoriteMap = saved.Favorites;
+                if (saved.Progress != null) _progressMap = saved.Progress;
+                if (saved.CollectionProgress != null) _collectionProgressMap = saved.CollectionProgress;
                 if (saved.RcloneConfigs != null) _rcloneConfigs = saved.RcloneConfigs;
                 if (saved.RcloneSources != null) _rcloneSources = saved.RcloneSources;
                 if (saved.RcloneAutoUpdate.HasValue) _rcloneAutoUpdate = saved.RcloneAutoUpdate.Value;
@@ -488,6 +492,8 @@ public sealed class ServerCore
                 RootDirs = _rootDirs,
                 Watched = _watchedMap,
                 Favorites = _favoriteMap,
+                Progress = _progressMap,
+                CollectionProgress = _collectionProgressMap,
                 RcloneConfigs = _rcloneConfigs,
                 RcloneSources = _rcloneSources,
                 RcloneAutoUpdate = _rcloneAutoUpdate,
@@ -659,6 +665,7 @@ public sealed class ServerCore
             {
                 v.Watched = _watchedMap.TryGetValue(v.Id, out var w) && w;
                 v.Favorite = _favoriteMap.TryGetValue(v.Id, out var f) && f;
+                v.Progress = _progressMap.TryGetValue(v.Id, out var p) ? p : 0;
                 merged.Add(v);
                 byId[v.Id] = v;
             }
@@ -667,6 +674,7 @@ public sealed class ServerCore
                 if (byId.ContainsKey(v.Id)) continue;
                 v.Watched = _watchedMap.TryGetValue(v.Id, out var w) && w;
                 v.Favorite = _favoriteMap.TryGetValue(v.Id, out var f) && f;
+                v.Progress = _progressMap.TryGetValue(v.Id, out var p) ? p : 0;
                 if (_videoById.TryGetValue(v.Id, out var oldV) && v.Duration <= 0) v.Duration = oldV.Duration;
                 merged.Add(v);
                 byId[v.Id] = v;
@@ -814,9 +822,102 @@ public sealed class ServerCore
                     cloudScanning = scanning,
                     rcloneConfigs = _rcloneConfigs,
                     rcloneSources = _rcloneSources,
+                    collectionProgress = _collectionProgressMap,
                     videos = _videos
                 });
             }
+        });
+
+        app.MapPost("/api/progress", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var id = root.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
+            double pos = root.TryGetProperty("position", out var pEl) && pEl.TryGetDouble(out var pv) ? pv : 0;
+            double dur = root.TryGetProperty("duration", out var dEl) && dEl.TryGetDouble(out var dv) ? dv : 0;
+            double watchSec = root.TryGetProperty("watchSeconds", out var wEl) && wEl.TryGetDouble(out var wv) ? wv : 999;
+            bool clear = root.TryGetProperty("clear", out var cEl) && cEl.ValueKind == JsonValueKind.True;
+
+            if (string.IsNullOrEmpty(id)) return Results.BadRequest();
+
+            bool saved = false;
+            lock (_stateLock)
+            {
+                _videoById.TryGetValue(id, out var v);
+                if (dur <= 0 && v != null && v.Duration > 0) dur = v.Duration;
+
+                // Ignore very short videos (< 60s) unless explicitly clearing
+                if (!clear && dur > 0 && dur < 60.0)
+                {
+                    return Results.Json(new { ok = true, saved = false, reason = "too_short" });
+                }
+
+                bool finished = !clear && dur > 0 && (pos >= dur - 10.0 || (pos / dur) >= 0.95);
+                if (clear || finished)
+                {
+                    _progressMap.Remove(id);
+                    if (v != null)
+                    {
+                        v.Progress = 0;
+                        if (!string.IsNullOrEmpty(v.CollectionId))
+                        {
+                            if (finished)
+                            {
+                                // Advance collection resume point to the next episode if one exists; otherwise reset collection
+                                var nextEp = _videos.FirstOrDefault(x =>
+                                    x.CollectionId == v.CollectionId && x.EpisodeIndex == v.EpisodeIndex + 1);
+                                if (nextEp != null)
+                                {
+                                    _collectionProgressMap[v.CollectionId] = new CollectionProgressEntry
+                                    {
+                                        VideoId = nextEp.Id,
+                                        Position = 0,
+                                        UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                                    };
+                                }
+                                else
+                                {
+                                    _collectionProgressMap.Remove(v.CollectionId);
+                                }
+                            }
+                            else if (_collectionProgressMap.TryGetValue(v.CollectionId, out var cp) && cp.VideoId == id)
+                            {
+                                _collectionProgressMap.Remove(v.CollectionId);
+                            }
+                        }
+                    }
+                    SaveStateLocked();
+                    return Results.Json(new { ok = true, saved = false, cleared = true });
+                }
+
+                // Ignore quick swipes (watched < 5s and still near start < 10s)
+                if (watchSec < 5.0 && pos < 10.0)
+                {
+                    return Results.Json(new { ok = true, saved = false, reason = "quick_swipe" });
+                }
+
+                if (pos >= 5.0)
+                {
+                    double cleanPos = Math.Round(pos, 1);
+                    _progressMap[id] = cleanPos;
+                    if (v != null)
+                    {
+                        v.Progress = cleanPos;
+                        if (!string.IsNullOrEmpty(v.CollectionId))
+                        {
+                            _collectionProgressMap[v.CollectionId] = new CollectionProgressEntry
+                            {
+                                VideoId = v.Id,
+                                Position = cleanPos,
+                                UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                            };
+                        }
+                    }
+                    SaveStateLocked();
+                    saved = true;
+                }
+            }
+            return Results.Json(new { ok = true, saved });
         });
 
         app.MapPost("/api/watched", async (HttpContext ctx) =>
@@ -945,11 +1046,17 @@ public sealed class ServerCore
 
             lock (_stateLock)
             {
+                var delSet = new HashSet<string>(deletedIds);
                 foreach (var did in deletedIds)
                 {
                     _watchedMap.Remove(did);
                     _favoriteMap.Remove(did);
+                    _progressMap.Remove(did);
                 }
+                if (isCollection && targets.Count > 0 && !string.IsNullOrEmpty(targets[0].CollectionId))
+                    _collectionProgressMap.Remove(targets[0].CollectionId);
+                foreach (var k in _collectionProgressMap.Where(kv => delSet.Contains(kv.Value.VideoId)).Select(kv => kv.Key).ToList())
+                    _collectionProgressMap.Remove(k);
                 SaveStateLocked();
             }
             ScanLocalVideos();
@@ -1001,6 +1108,13 @@ public sealed class ServerCore
                     {
                         _watchedMap.Remove(v.Id);
                         _favoriteMap.Remove(v.Id);
+                        _progressMap.Remove(v.Id);
+                        if (!string.IsNullOrEmpty(v.CollectionId) &&
+                            _collectionProgressMap.TryGetValue(v.CollectionId, out var cp) &&
+                            cp.VideoId == v.Id)
+                        {
+                            _collectionProgressMap.Remove(v.CollectionId);
+                        }
                     }
 
                     if (!string.IsNullOrEmpty(v.CollectionId))
@@ -1067,6 +1181,7 @@ public sealed class ServerCore
                     cloudScanning = scanning,
                     rcloneConfigs = _rcloneConfigs,
                     rcloneSources = _rcloneSources,
+                    collectionProgress = _collectionProgressMap,
                     videos = _videos
                 });
             }

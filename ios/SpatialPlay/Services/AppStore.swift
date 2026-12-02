@@ -17,6 +17,7 @@ final class AppStore: ObservableObject {
     // Media & Sources
     @Published var allVideos: [VideoItem] = []
     @Published var feedVideos: [VideoItem] = []
+    @Published var collectionProgress: [String: CollectionProgressEntry] = [:]
     @Published var currentIndex: Int = 0
     @Published var rootDirs: [String] = []
     @Published var rcloneConfigs: [RcloneConfig] = []
@@ -93,6 +94,9 @@ final class AppStore: ObservableObject {
     private var sessionPlayedIDs: Set<String> = []
     private var toastTask: Task<Void, Never>?
     private var syncTimer: Timer?
+    private var activeViewStartTime: Date = Date()
+    private var lastProgressUploadAt: Date = .distantPast
+    private var userSoughtCurrentVideo: Bool = false
 
     // Player Command Closures wired by FeedPagerViewController
     var onRequestSeek: ((Double, Bool) -> Void)?
@@ -370,6 +374,9 @@ final class AppStore: ObservableObject {
 
             let oldIDs = Set(allVideos.map(\.id))
             let changed = incoming.count != allVideos.count || incoming.contains(where: { !oldIDs.contains($0.id) })
+            if let cp = resp.collectionProgress {
+                collectionProgress = cp
+            }
             if changed {
                 allVideos = incoming
                 if feedVideos.isEmpty && !incoming.isEmpty {
@@ -381,6 +388,7 @@ final class AppStore: ObservableObject {
 
     private func applyVideosResponse(_ resp: VideosResponse, resetFeed: Bool) {
         allVideos = resp.videos ?? []
+        collectionProgress = resp.collectionProgress ?? [:]
         rootDirs = resp.rootDirs ?? []
         rcloneConfigs = resp.rcloneConfigs ?? []
         rcloneSources = resp.rcloneSources ?? []
@@ -424,8 +432,14 @@ final class AppStore: ObservableObject {
             }
         }
 
-        for (_, bucket) in colBuckets {
-            let ordered = bucket.sorted { Self.compareEpisodeOrder($0, $1) }
+        for (cid, bucket) in colBuckets {
+            var ordered = bucket.sorted { Self.compareEpisodeOrder($0, $1) }
+            // Resume collection automatically from the last played episode if saved!
+            if let cp = collectionProgress[cid],
+               let resumeIdx = ordered.firstIndex(where: { $0.id == cp.videoId }),
+               resumeIdx > 0 {
+                ordered = Array(ordered[resumeIdx...])
+            }
             let maxMod = ordered.map(\.modTime).max() ?? 0
             units.append(FeedUnit(videos: ordered, modTime: maxMod))
         }
@@ -452,12 +466,126 @@ final class AppStore: ObservableObject {
         bufferPercent = 0
         cacheSpeedBytesPerSec = 0
         bufferedDuration = 0
+        resetActiveViewTracking()
         prepareSubtitlesForCurrentVideo()
         feedReloadToken = UUID()
+        announceResumeIfNeeded(for: currentVideo)
         prefetchNextCloudVideo()
     }
 
+    func resumePosition(for video: VideoItem?) -> Double {
+        guard let video else { return 0 }
+        let dur = video.duration
+        if dur > 0 && dur < 60.0 { return 0 }
+
+        var pos = video.progress ?? 0
+        if pos < 5.0, video.isCollection,
+           let cp = collectionProgress[video.safeCollectionId],
+           cp.videoId == video.id {
+            pos = cp.position
+        }
+        guard pos >= 5.0 else { return 0 }
+        if dur > 0 && (pos >= dur - 10.0 || pos / dur >= 0.95) { return 0 }
+        return pos
+    }
+
+    func resetActiveViewTracking() {
+        activeViewStartTime = Date()
+        lastProgressUploadAt = .distantPast
+        userSoughtCurrentVideo = false
+    }
+
+    func markUserSought() {
+        userSoughtCurrentVideo = true
+    }
+
+    func announceResumeIfNeeded(for video: VideoItem?) {
+        guard let video else { return }
+        let pos = resumePosition(for: video)
+        if pos >= 5.0 {
+            if video.isCollection {
+                showToast("合集续播 · 第 \(video.episodeIndex ?? 1) 集 \(formatSeconds(pos))")
+            } else {
+                showToast("已续播至 \(formatSeconds(pos))")
+            }
+        }
+    }
+
+    func handlePlaybackTimeUpdate(position: Double, duration dur: Double) {
+        currentTime = position
+        if dur > 0 {
+            self.duration = dur
+            if feedVideos.indices.contains(currentIndex) {
+                feedVideos[currentIndex].duration = dur
+            }
+        }
+        if let v = currentVideo {
+            recordPlaybackProgress(video: v, position: position, duration: dur > 0 ? dur : v.duration, forceFlush: false)
+        }
+    }
+
+    func flushCurrentPlaybackProgress() {
+        guard let v = currentVideo else { return }
+        let dur = duration > 0 ? duration : v.duration
+        recordPlaybackProgress(video: v, position: currentTime, duration: dur, forceFlush: true)
+    }
+
+    private func recordPlaybackProgress(video: VideoItem, position: Double, duration dur: Double, forceFlush: Bool) {
+        guard position.isFinite && position >= 0 else { return }
+        // Ignore very short videos (< 60s)
+        if dur > 0 && dur < 60.0 { return }
+        // If duration is still unknown on a quick swipe, skip
+        if dur <= 0 && position < 15.0 { return }
+
+        let watchedSec = Date().timeIntervalSince(activeViewStartTime)
+        let isFinished = dur > 0 && (position >= dur - 10.0 || (position / dur) >= 0.95)
+
+        if isFinished {
+            let hadProgress = (video.progress ?? 0) > 0 || (video.isCollection && collectionProgress[video.safeCollectionId]?.videoId == video.id)
+            if hadProgress || forceFlush {
+                if let idx = allVideos.firstIndex(where: { $0.id == video.id }) { allVideos[idx].progress = 0 }
+                if let idx = feedVideos.firstIndex(where: { $0.id == video.id }) { feedVideos[idx].progress = 0 }
+                if video.isCollection {
+                    let cid = video.safeCollectionId
+                    let nextEp = allVideos.first(where: { $0.safeCollectionId == cid && ($0.episodeIndex ?? 0) == (video.episodeIndex ?? 0) + 1 })
+                    if let nextEp {
+                        collectionProgress[cid] = CollectionProgressEntry(videoId: nextEp.id, position: 0, updatedAt: Int64(Date().timeIntervalSince1970))
+                    } else {
+                        collectionProgress.removeValue(forKey: cid)
+                    }
+                }
+                lastProgressUploadAt = Date()
+                Task {
+                    try? await api.saveProgress(id: video.id, position: position, duration: dur, watchSeconds: watchedSec, clear: false)
+                }
+            }
+            return
+        }
+
+        // Ignore quick swipes (< 6 seconds active view without deliberate seek)
+        if !userSoughtCurrentVideo && watchedSec < 6.0 { return }
+        if position < 5.0 { return }
+
+        if !forceFlush && Date().timeIntervalSince(lastProgressUploadAt) < 5.0 { return }
+        lastProgressUploadAt = Date()
+
+        let rounded = (position * 10.0).rounded() / 10.0
+        if let idx = allVideos.firstIndex(where: { $0.id == video.id }) { allVideos[idx].progress = rounded }
+        if let idx = feedVideos.firstIndex(where: { $0.id == video.id }) { feedVideos[idx].progress = rounded }
+        if video.isCollection {
+            collectionProgress[video.safeCollectionId] = CollectionProgressEntry(
+                videoId: video.id,
+                position: rounded,
+                updatedAt: Int64(Date().timeIntervalSince1970)
+            )
+        }
+        Task {
+            try? await api.saveProgress(id: video.id, position: rounded, duration: dur, watchSeconds: watchedSec, clear: false)
+        }
+    }
+
     func jumpToVideo(_ video: VideoItem) {
+        flushCurrentPlaybackProgress()
         if let idx = feedVideos.firstIndex(where: { $0.id == video.id }) {
             currentIndex = idx
             currentTime = 0
@@ -466,12 +594,12 @@ final class AppStore: ObservableObject {
             isBuffering = true
             bufferPercent = 0
             bufferedDuration = 0
+            resetActiveViewTracking()
             prepareSubtitlesForCurrentVideo()
             jumpScrollToken = UUID()
+            announceResumeIfNeeded(for: video)
             prefetchNextCloudVideo()
         } else {
-            // Video wasn't in the current filtered feed (e.g. watched episode picked while in .unwatched):
-            // insert this episode cleanly right after current position and jump to it.
             let insertAt = min(feedVideos.count, max(0, currentIndex))
             feedVideos.insert(video, at: insertAt)
             currentIndex = insertAt
@@ -481,8 +609,10 @@ final class AppStore: ObservableObject {
             isBuffering = true
             bufferPercent = 0
             bufferedDuration = 0
+            resetActiveViewTracking()
             prepareSubtitlesForCurrentVideo()
             feedReloadToken = UUID()
+            announceResumeIfNeeded(for: video)
             prefetchNextCloudVideo()
         }
     }
@@ -504,6 +634,13 @@ final class AppStore: ObservableObject {
     func handleSwipedFrom(oldIndex: Int, to newIndex: Int) {
         if oldIndex != newIndex, feedVideos.indices.contains(oldIndex) {
             let prev = feedVideos[oldIndex]
+            // Flush progress for the video being swiped away (automatically ignores short videos & quick swipes)
+            recordPlaybackProgress(
+                video: prev,
+                position: currentTime,
+                duration: duration > 0 ? duration : prev.duration,
+                forceFlush: true
+            )
             sessionPlayedIDs.insert(prev.id)
             if !prev.watched {
                 // Swipe marks ONLY the single episode watched so remaining collection episodes keep playing
@@ -517,7 +654,9 @@ final class AppStore: ObservableObject {
         isBuffering = currentVideo != nil
         bufferPercent = 0
         bufferedDuration = 0
+        resetActiveViewTracking()
         prepareSubtitlesForCurrentVideo()
+        announceResumeIfNeeded(for: currentVideo)
         prefetchNextCloudVideo()
     }
 
@@ -653,9 +792,18 @@ final class AppStore: ObservableObject {
 
             allVideos.removeAll { deletedSet.contains($0.id) }
             feedVideos.removeAll { deletedSet.contains($0.id) }
+            for did in deletedSet {
+                subtitleDelays.removeValue(forKey: did)
+            }
+            if v.isCollection {
+                collectionProgress.removeValue(forKey: v.safeCollectionId)
+                subtitleDelays.removeValue(forKey: "col:\(v.safeCollectionId)")
+            }
+            UserDefaults.standard.set(subtitleDelays, forKey: "sp_subDelays")
             if currentIndex >= feedVideos.count {
                 currentIndex = max(0, feedVideos.count - 1)
             }
+            resetActiveViewTracking()
             prepareSubtitlesForCurrentVideo()
             feedReloadToken = UUID()
             showControlSheet = false
@@ -676,6 +824,15 @@ final class AppStore: ObservableObject {
             let res = try await api.deleteWatched()
             let cnt = res.deletedCount ?? 0
             let mb = Double(res.freedBytes ?? 0) / 1_048_576.0
+            if let delIds = res.deletedIds {
+                let delSet = Set(delIds)
+                for did in delSet { subtitleDelays.removeValue(forKey: did) }
+                for (cid, cp) in collectionProgress where delSet.contains(cp.videoId) {
+                    collectionProgress.removeValue(forKey: cid)
+                    subtitleDelays.removeValue(forKey: "col:\(cid)")
+                }
+                UserDefaults.standard.set(subtitleDelays, forKey: "sp_subDelays")
+            }
             Haptics.success()
             showToast(String(format: "已清理 %d 个视频 (释放 %.1f MB)", cnt, mb))
             await refreshVideos(resetFeed: true)

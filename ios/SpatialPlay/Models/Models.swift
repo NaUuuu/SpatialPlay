@@ -98,6 +98,7 @@ struct VideoItem: Identifiable, Codable, Hashable {
     var favorite: Bool
     let needsHls: Bool
     var duration: Double
+    var progress: Double?
 
     // Collection & TV Series metadata
     let collectionId: String?
@@ -189,6 +190,12 @@ struct ServerInfo: Codable {
     let hasRclone: Bool
 }
 
+struct CollectionProgressEntry: Codable, Hashable {
+    let videoId: String
+    let position: Double
+    let updatedAt: Int64
+}
+
 struct VideosResponse: Codable {
     let rootDirs: [String]?
     let hasFfmpeg: Bool?
@@ -196,6 +203,7 @@ struct VideosResponse: Codable {
     let cloudScanning: Bool?
     let rcloneConfigs: [RcloneConfig]?
     let rcloneSources: [RcloneSource]?
+    let collectionProgress: [String: CollectionProgressEntry]?
     let videos: [VideoItem]?
 }
 
