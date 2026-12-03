@@ -443,9 +443,12 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private var lastConnectError: String = ""
+
     func startPeriodicSync() {
         syncTimer?.invalidate()
-        syncTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = (activeRoute == .remote) ? 20.0 : 8.0
+        syncTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 await self?.syncSilently()
             }
@@ -455,7 +458,7 @@ final class AppStore: ObservableObject {
     func connect(to url: String, name: String = "", asRoute: ActiveRoute? = nil) async -> Bool {
         let normalized = APIClient.normalize(url)
         guard !normalized.isEmpty else { return false }
-        let timeout: TimeInterval = (asRoute == .remote) ? 6.0 : 3.5
+        let timeout: TimeInterval = (asRoute == .remote) ? 10.0 : 4.0
         do {
             let info = try await api.probeServerInfo(baseURL: normalized, timeout: timeout)
             api.baseURL = normalized
@@ -477,7 +480,8 @@ final class AppStore: ObservableObject {
             return true
         } catch {
             isConnected = false
-            showToast("连接失败，请检查地址或确认电脑已启动 TikTokLAN")
+            lastConnectError = error.localizedDescription
+            showToast("连接失败：\(error.localizedDescription)")
             return false
         }
     }
@@ -514,14 +518,17 @@ final class AppStore: ObservableObject {
                 showServerConnect = true
                 return false
             }
-            if await tryConnectEndpoint(remote, route: .remote, timeout: 6.0) { return true }
-            if showResultToast { showToast("外网 FRP 连接失败，请检查公网地址或电脑 frpc") }
+            if await tryConnectEndpoint(remote, route: .remote, timeout: 10.0) { return true }
+            if showResultToast {
+                let detail = lastConnectError.isEmpty ? "请检查公网地址或电脑 frpc" : lastConnectError
+                showToast("外网 FRP 连接失败：\(detail)")
+            }
             return false
 
         case .auto:
             // Strictly cellular (not on Wi-Fi) -> go straight to Remote FRP with zero delay
             if isStrictlyCellular && !remote.isEmpty {
-                if await tryConnectEndpoint(remote, route: .remote, timeout: 6.0) { return true }
+                if await tryConnectEndpoint(remote, route: .remote, timeout: 10.0) { return true }
             }
 
             // On Wi-Fi / Ethernet: STRICTLY verify LAN first (NEVER race WAN!)
@@ -541,10 +548,13 @@ final class AppStore: ObservableObject {
 
             // All LAN checks failed -> seamlessly switch to Remote FRP if configured!
             if !remote.isEmpty {
-                if await tryConnectEndpoint(remote, route: .remote, timeout: 6.0) { return true }
+                if await tryConnectEndpoint(remote, route: .remote, timeout: 10.0) { return true }
             }
 
-            if showResultToast { showToast("无法连接服务端，请检查局域网或外网 FRP 配置") }
+            if showResultToast {
+                let detail = lastConnectError.isEmpty ? "请检查局域网或外网 FRP 配置" : lastConnectError
+                showToast("连接失败：\(detail)")
+            }
             return false
         }
     }
@@ -554,6 +564,7 @@ final class AppStore: ObservableObject {
         guard !norm.isEmpty else { return false }
         do {
             let info = try await api.probeServerInfo(baseURL: norm, timeout: timeout)
+            lastConnectError = ""
             api.baseURL = norm
             serverURL = norm
             activeRoute = route
@@ -567,6 +578,7 @@ final class AppStore: ObservableObject {
             showToast("已连接 \(serverName)（\(tag)）")
             return true
         } catch {
+            lastConnectError = error.localizedDescription
             return false
         }
     }
@@ -728,6 +740,21 @@ final class AppStore: ObservableObject {
         // Avoid background polling churn while user is actively interacting with the Settings sheet
         if showControlSheet { return }
         do {
+            // Ultra-lightweight 200-byte change check via /api/info!
+            // Avoids re-downloading 10+ MB video lists every few seconds (critical over FRP remote!).
+            let info = try await api.probeServerInfo(baseURL: serverURL, timeout: activeRoute == .remote ? 8.0 : 3.0)
+            let newScan = info.cloudScanning ?? false
+            let newReady = info.cloudReady ?? !newScan
+            if cloudScanning != newScan { cloudScanning = newScan }
+            let readyChanged = (cloudReady != newReady)
+            if readyChanged { cloudReady = newReady }
+
+            let countChanged = info.totalVideos != allVideos.count
+            if !countChanged && !allVideos.isEmpty {
+                if readyChanged { recomputeCleanableCache() }
+                return
+            }
+
             let resp = try await api.fetchVideos(quick: true)
             let incoming = resp.videos ?? []
             let newRoots = resp.rootDirs ?? []
@@ -735,17 +762,12 @@ final class AppStore: ObservableObject {
             let newSrcs = resp.rcloneSources ?? []
             let newFf = resp.hasFfmpeg ?? false
             let newRc = resp.hasRclone ?? false
-            let newScan = resp.cloudScanning ?? false
-            let newReady = resp.cloudReady ?? !newScan
 
             if rootDirs != newRoots { rootDirs = newRoots }
             if rcloneConfigs != newCfgs { rcloneConfigs = newCfgs }
             if rcloneSources != newSrcs { rcloneSources = newSrcs }
             if hasFFmpeg != newFf { hasFFmpeg = newFf }
             if hasRclone != newRc { hasRclone = newRc }
-            if cloudScanning != newScan { cloudScanning = newScan }
-            let readyChanged = (cloudReady != newReady)
-            if readyChanged { cloudReady = newReady }
 
             let oldIDs = Set(allVideos.map(\.id))
             let changed = incoming.count != allVideos.count || incoming.contains(where: { !oldIDs.contains($0.id) })

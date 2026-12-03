@@ -46,8 +46,6 @@
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SpatialPlay 需要访问局域网以自动发现并流畅播放电脑端 TikTokLAN 服务端的本地与网盘视频。</string>

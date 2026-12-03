@@ -1396,9 +1396,16 @@
 
   async function syncNewVideos() {
     try {
+      const infoRes = await fetch('/api/info?t=' + Date.now(), { cache: 'no-store' });
+      const info = await infoRes.json();
+      cloudReady = info.cloudReady !== false;
+      if (allVideos.length > 0 && info.totalVideos === allVideos.length) return;
+
       const res = await fetch('/api/videos?quick=1&t=' + Date.now(), { cache: 'no-store' });
       const data = await res.json();
       const incoming = data.videos || [];
+      collectionProgress = data.collectionProgress || collectionProgress;
+      cloudReady = data.cloudReady !== false;
       rootDirs = data.rootDirs || [];
       rcloneConfigs = data.rcloneConfigs || [];
       rcloneSources = data.rcloneSources || [];

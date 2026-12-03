@@ -190,6 +190,8 @@ struct ServerInfo: Codable {
     let cloudVideos: Int
     let hasFfmpeg: Bool
     let hasRclone: Bool
+    let cloudScanning: Bool?
+    let cloudReady: Bool?
 }
 
 struct CollectionProgressEntry: Codable, Hashable {

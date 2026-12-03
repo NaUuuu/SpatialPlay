@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,6 +8,8 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
@@ -792,8 +795,18 @@ public sealed class ServerCore
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls($"http://0.0.0.0:{ServerPort}");
+        builder.Services.AddResponseCompression(opts =>
+        {
+            opts.EnableForHttps = true;
+            opts.Providers.Add<BrotliCompressionProvider>();
+            opts.Providers.Add<GzipCompressionProvider>();
+            opts.MimeTypes = ResponseCompressionDefaults.MimeTypes.Concat(["application/json", "text/html"]);
+        });
+        builder.Services.Configure<GzipCompressionProviderOptions>(opts => opts.Level = CompressionLevel.Fastest);
+        builder.Services.Configure<BrotliCompressionProviderOptions>(opts => opts.Level = CompressionLevel.Fastest);
 
         var app = builder.Build();
+        app.UseResponseCompression();
 
         // CORS middleware
         app.Use(async (ctx, next) =>
@@ -860,6 +873,9 @@ public sealed class ServerCore
         app.MapGet("/api/info", () =>
         {
             var snap = GetDashboardSnapshot();
+            var (scanning, _, _, _) = Rclone.GetCloudSnapshot();
+            bool cloudReady;
+            lock (_stateLock) cloudReady = !scanning && (Rclone.HasSuccessfulScan || _rcloneSources.All(s => !s.Enabled));
             return Results.Json(new
             {
                 name = Environment.MachineName,
@@ -872,6 +888,8 @@ public sealed class ServerCore
                 cloudVideos = snap.Cloud,
                 hasFfmpeg = HasFfmpeg,
                 hasRclone = HasRclone,
+                cloudScanning = scanning,
+                cloudReady,
                 rcloneConfigs = snap.Configs.Count,
                 rcloneSources = snap.Sources.Count
             });
