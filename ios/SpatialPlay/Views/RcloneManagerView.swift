@@ -18,6 +18,8 @@ struct RcloneManagerView: View {
     @State private var selectedRemote: String = ""
     @State private var currentPath: String = ""
     @State private var entries: [RcloneBrowseEntry] = []
+    @State private var selectedPaths: [String: String] = [:] // remotePath -> displayName
+    @State private var isBatchAdding: Bool = false
     @State private var isBrowsing: Bool = false
     @State private var browseError: String? = nil
 
@@ -163,6 +165,7 @@ struct RcloneManagerView: View {
                                         Button {
                                             selectedRemote = r.name
                                             currentPath = ""
+                                            selectedPaths.removeAll()
                                             Task { await loadDir("") }
                                         } label: {
                                             Text(r.type.isEmpty ? r.name : "\(r.name) (\(r.type))")
@@ -215,8 +218,71 @@ struct RcloneManagerView: View {
                                 .foregroundStyle(.white.opacity(0.55))
                                 .padding(.vertical, 6)
                         } else {
+                            let existingPaths = Set(
+                                store.rcloneSources
+                                    .filter { $0.configId == activeCfg.id && $0.remote == selectedRemote }
+                                    .map { $0.remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+                            )
+                            let selectable = entries.filter { !existingPaths.contains($0.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) }
+                            let allChecked = !selectable.isEmpty && selectable.allSatisfy { selectedPaths[$0.path] != nil }
+
+                            if !selectable.isEmpty || !selectedPaths.isEmpty {
+                                HStack(spacing: 8) {
+                                    if !selectable.isEmpty {
+                                        Button(allChecked ? "取消本页" : "全选本页") {
+                                            Haptics.selection()
+                                            if allChecked {
+                                                for e in selectable { selectedPaths.removeValue(forKey: e.path) }
+                                            } else {
+                                                for e in selectable { selectedPaths[e.path] = e.name }
+                                            }
+                                        }
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.cyan)
+                                    }
+                                    Spacer()
+                                    if !selectedPaths.isEmpty {
+                                        Button("清空") {
+                                            selectedPaths.removeAll()
+                                        }
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.65))
+
+                                        Button {
+                                            Task { await addSelectedSources() }
+                                        } label: {
+                                            Text(isBatchAdding ? "添加中..." : "批量添加(\(selectedPaths.count))")
+                                                .font(.system(size: 11, weight: .bold))
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.cyan)
+                                        .controlSize(.mini)
+                                        .disabled(isBatchAdding)
+                                    }
+                                }
+                            }
+
                             ForEach(entries) { entry in
-                                HStack {
+                                let normPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                let alreadyAdded = existingPaths.contains(normPath)
+                                let isChecked = selectedPaths[entry.path] != nil
+                                HStack(spacing: 8) {
+                                    Button {
+                                        guard !alreadyAdded else { return }
+                                        Haptics.selection()
+                                        if isChecked {
+                                            selectedPaths.removeValue(forKey: entry.path)
+                                        } else {
+                                            selectedPaths[entry.path] = entry.name
+                                        }
+                                    } label: {
+                                        Image(systemName: alreadyAdded ? "checkmark.circle.fill" : (isChecked ? "checkmark.circle.fill" : "circle"))
+                                            .font(.system(size: 18))
+                                            .foregroundStyle(alreadyAdded ? .green.opacity(0.75) : (isChecked ? .cyan : .white.opacity(0.42)))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(alreadyAdded)
+
                                     Button {
                                         Task { await loadDir(entry.path) }
                                     } label: {
@@ -229,17 +295,24 @@ struct RcloneManagerView: View {
                                                 .lineLimit(1)
                                             Spacer()
                                         }
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
 
-                                    Button("选用") {
-                                        Task { await addSource(path: entry.path, customLabel: "\(activeCfg.name) · \(entry.name)") }
+                                    if alreadyAdded {
+                                        Text("已选用")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.green)
+                                    } else {
+                                        Button("选用") {
+                                            Task { await addSource(path: entry.path, customLabel: "\(activeCfg.name) · \(entry.name)") }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
                                 }
                                 .padding(8)
-                                .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.06)))
+                                .background(RoundedRectangle(cornerRadius: 10).fill(isChecked ? Color.cyan.opacity(0.14) : Color.white.opacity(0.06)))
                             }
                         }
                     }
@@ -369,6 +442,7 @@ struct RcloneManagerView: View {
         browsingConfig = cfg
         remotes = []
         entries = []
+        selectedPaths.removeAll()
         selectedRemote = ""
         currentPath = ""
         browseError = nil
@@ -407,6 +481,34 @@ struct RcloneManagerView: View {
         } catch {
             browseError = "连接超时，请检查该配置的代理设置"
             entries = []
+        }
+    }
+
+    private func addSelectedSources() async {
+        guard let cfg = browsingConfig, !selectedRemote.isEmpty, !selectedPaths.isEmpty else { return }
+        isBatchAdding = true
+        defer { isBatchAdding = false }
+        let items = selectedPaths.sorted { $0.value.localizedStandardCompare($1.value) == .orderedAscending }
+        var addedCount = 0
+        for (path, name) in items {
+            if let res = try? await store.api.addRcloneSource(
+                configId: cfg.id,
+                remote: selectedRemote,
+                remotePath: path,
+                label: "\(cfg.name) · \(name)"
+            ), res.ok {
+                store.rcloneSources = res.sources ?? store.rcloneSources
+                addedCount += 1
+            }
+        }
+        selectedPaths.removeAll()
+        if addedCount > 0 {
+            Haptics.success()
+            store.showToast("已批量添加 \(addedCount) 个网盘目录，正在后台扫描...")
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await store.refreshVideos(resetFeed: false, quick: true)
+        } else {
+            store.showToast("批量添加失败")
         }
     }
 

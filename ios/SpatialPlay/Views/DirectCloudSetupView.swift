@@ -342,16 +342,31 @@ private struct DirectCloudFolderBrowserSheet: View {
 
     @State private var stack: [(id: String, name: String)] = []
     @State private var items: [DirectCloudBrowseItem] = []
+    @State private var selectedDirs: [String: String] = [:] // folderIdOrPath -> displayName (persists across subfolders!)
     @State private var isLoading: Bool = false
     @State private var errorMsg: String = ""
 
     private var currentId: String { stack.last?.id ?? "" }
     private var currentName: String { stack.last?.name ?? account.name }
 
+    private var existingIds: Set<String> {
+        Set(store.directFolders.filter { $0.accountId == account.id }.map(\.folderIdOrPath))
+    }
+
+    private var selectableInPage: [DirectCloudBrowseItem] {
+        let existing = existingIds
+        return items.filter { !existing.contains($0.id) }
+    }
+
+    private var allSelectableInPageChecked: Bool {
+        let cands = selectableInPage
+        return !cands.isEmpty && cands.allSatisfy { selectedDirs[$0.id] != nil }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 10) {
-                // Breadcrumb bar
+                // Breadcrumb + Select All in Page bar
                 HStack(spacing: 8) {
                     if !stack.isEmpty {
                         Button {
@@ -370,28 +385,23 @@ private struct DirectCloudFolderBrowserSheet: View {
                         .lineLimit(1)
                         .truncationMode(.head)
                     Spacer()
+
+                    if !selectableInPage.isEmpty {
+                        Button(allSelectableInPageChecked ? "取消本页" : "全选本页") {
+                            Haptics.selection()
+                            let cands = selectableInPage
+                            if allSelectableInPageChecked {
+                                for d in cands { selectedDirs.removeValue(forKey: d.id) }
+                            } else {
+                                for d in cands { selectedDirs[d.id] = d.name }
+                            }
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.cyan)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-
-                // Quick add current directory CTA
-                Button {
-                    let targetId = currentId
-                    let targetName = stack.isEmpty ? "\(account.name)（全部）" : currentName
-                    store.addDirectFolder(accountId: account.id, name: targetName, folderIdOrPath: targetId)
-                    dismiss()
-                } label: {
-                    Label(
-                        stack.isEmpty ? "添加根目录到播放列表" : "添加当前目录「\(currentName)」到播放列表",
-                        systemImage: "checkmark.circle.fill"
-                    )
-                    .font(.system(size: 13, weight: .bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
-                .padding(.horizontal, 16)
 
                 if isLoading {
                     Spacer()
@@ -415,27 +425,59 @@ private struct DirectCloudFolderBrowserSheet: View {
                     Spacer()
                 } else if items.isEmpty {
                     Spacer()
-                    Text("此目录下没有子文件夹，可直接点击上方蓝色按钮添加当前目录")
+                    Text("此目录下没有子文件夹，可直接点击下方按钮添加当前目录")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.58))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 28)
                     Spacer()
                 } else {
+                    let existing = existingIds
                     List(items) { dir in
-                        HStack(spacing: 10) {
+                        let alreadyAdded = existing.contains(dir.id)
+                        let isChecked = selectedDirs[dir.id] != nil
+
+                        HStack(spacing: 12) {
+                            // Multi-select checkbox (does NOT navigate)
+                            Button {
+                                guard !alreadyAdded else { return }
+                                Haptics.selection()
+                                if isChecked {
+                                    selectedDirs.removeValue(forKey: dir.id)
+                                } else {
+                                    selectedDirs[dir.id] = dir.name
+                                }
+                            } label: {
+                                Image(systemName: alreadyAdded ? "checkmark.circle.fill" : (isChecked ? "checkmark.circle.fill" : "circle"))
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(alreadyAdded ? .green.opacity(0.7) : (isChecked ? .cyan : .white.opacity(0.45)))
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(alreadyAdded)
+
+                            // Tap folder name to drill into subfolders
                             Button {
                                 stack.append((dir.id, dir.name))
                                 loadCurrent()
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: "folder.fill")
-                                        .foregroundStyle(.cyan)
+                                        .foregroundStyle(isChecked ? .cyan : .blue.opacity(0.85))
                                     Text(dir.name)
                                         .font(.system(size: 14, weight: .medium))
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                     Spacer()
+                                    if alreadyAdded {
+                                        Text("已添加")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(.green.opacity(0.16)))
+                                    }
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.4))
@@ -443,23 +485,66 @@ private struct DirectCloudFolderBrowserSheet: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-
-                            Button("添加") {
-                                store.addDirectFolder(accountId: account.id, name: dir.name, folderIdOrPath: dir.id)
-                                dismiss()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .tint(.cyan)
                         }
-                        .listRowBackground(Color.white.opacity(0.06))
+                        .listRowBackground(isChecked ? Color.cyan.opacity(0.12) : Color.white.opacity(0.06))
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                 }
+
+                // Persistent Bottom Action Bar (Batch Add Selected OR Add Current Dir)
+                VStack(spacing: 8) {
+                    Divider().opacity(0.25)
+                    if !selectedDirs.isEmpty {
+                        HStack(spacing: 10) {
+                            Button("清空(\(selectedDirs.count))") {
+                                Haptics.light()
+                                selectedDirs.removeAll()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+
+                            Button {
+                                Haptics.success()
+                                let batch = selectedDirs
+                                    .map { (idOrPath: $0.key, name: $0.value) }
+                                    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                                _ = store.addDirectFolders(accountId: account.id, folders: batch)
+                                dismiss()
+                            } label: {
+                                Label("批量添加已选的 \(selectedDirs.count) 个目录", systemImage: "checkmark.circle.fill")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.cyan)
+                        }
+                    } else {
+                        Button {
+                            Haptics.success()
+                            let targetId = currentId
+                            let targetName = stack.isEmpty ? "\(account.name)（全部）" : currentName
+                            store.addDirectFolder(accountId: account.id, name: targetName, folderIdOrPath: targetId)
+                            dismiss()
+                        } label: {
+                            Label(
+                                stack.isEmpty ? "直接添加根目录（或勾选上方多个子目录）" : "添加当前目录「\(currentName)」",
+                                systemImage: "folder.badge.plus"
+                            )
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
             .background(Color.black.ignoresSafeArea())
-            .navigationTitle("选择播放目录")
+            .navigationTitle("选择播放目录（支持多选）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

@@ -732,6 +732,23 @@ final class AppStore: ObservableObject {
         showToast("已添加直连文件夹：\(name)")
     }
 
+    func addDirectFolders(accountId: String, folders: [(idOrPath: String, name: String)]) -> Int {
+        var added = 0
+        for item in folders {
+            if !directFolders.contains(where: { $0.accountId == accountId && $0.folderIdOrPath == item.idOrPath }) {
+                directFolders.append(DirectCloudFolder(accountId: accountId, name: item.name, folderIdOrPath: item.idOrPath, enabled: true))
+                added += 1
+            }
+        }
+        if added > 0 {
+            persistDirectFolders()
+            showToast("已批量添加 \(added) 个直连文件夹")
+        } else {
+            showToast("所选文件夹均已在播放列表中")
+        }
+        return added
+    }
+
     func toggleDirectFolder(id: String) {
         guard let idx = directFolders.firstIndex(where: { $0.id == id }) else { return }
         directFolders[idx].enabled.toggle()
