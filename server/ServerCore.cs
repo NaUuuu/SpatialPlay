@@ -41,9 +41,11 @@ public sealed class ServerCore
     private readonly object _segLock = new();
     private readonly Dictionary<string, VideoMeta> _metaCache = new();
     private readonly Dictionary<string, byte[]> _segCache = new();
+    private readonly Dictionary<string, Task<byte[]>> _segInFlight = new();
+    private readonly SemaphoreSlim _hlsEncodeSem = new(3, 3);
     private readonly Queue<string> _segOrder = new();
     private long _segCacheSize;
-    private const long MaxSegCacheBytes = 64L * 1024 * 1024;
+    private const long MaxSegCacheBytes = 128L * 1024 * 1024;
 
     private string? _hwEncoder;
     private readonly object _hwLock = new();
@@ -1538,6 +1540,18 @@ public sealed class ServerCore
             return Results.Json(new { ok, remotes, error = err });
         });
 
+        // Strictly LAN/loopback-only credential export for iOS Direct Cloud Mode one-tap import
+        app.MapGet("/api/rclone/export-direct", async (HttpContext ctx) =>
+        {
+            if (ctx.Request.Headers.ContainsKey("X-Forwarded-For") || !IsPrivateOrLoopbackIP(ctx.Connection.RemoteIpAddress))
+            {
+                ctx.Response.StatusCode = 403;
+                return Results.Json(new { ok = false, error = "仅允许局域网设备访问凭证导出接口" });
+            }
+            var (ok, accounts, err) = await Rclone.ExportDirectAccountsAsync(ctx.RequestAborted);
+            return Results.Json(new { ok, accounts, error = err });
+        });
+
         app.MapGet("/api/rclone/browse", async (HttpContext ctx) =>
         {
             var cfgId = ctx.Request.Query["configId"].ToString();
@@ -1944,7 +1958,7 @@ public sealed class ServerCore
         if (v == null) { ctx.Response.StatusCode = 404; return; }
         if (!HasFfmpeg) { ctx.Response.StatusCode = 503; await ctx.Response.WriteAsync("FFmpeg not found"); return; }
 
-        const double segLen = 4.0;
+        const double segLen = 6.0;
         var mode = ctx.Request.Query["mode"].ToString();
         var quality = ctx.Request.Query["q"].ToString().ToLowerInvariant();
         if (quality != "720p" && quality != "high") quality = "1080p";
@@ -1960,7 +1974,7 @@ public sealed class ServerCore
             var sb = new StringBuilder();
             sb.AppendLine("#EXTM3U");
             sb.AppendLine("#EXT-X-VERSION:3");
-            sb.AppendLine("#EXT-X-TARGETDURATION:4");
+            sb.AppendLine("#EXT-X-TARGETDURATION:6");
             sb.AppendLine("#EXT-X-MEDIA-SEQUENCE:0");
             sb.AppendLine("#EXT-X-PLAYLIST-TYPE:VOD");
             int idx = 0;
@@ -1972,6 +1986,10 @@ public sealed class ServerCore
                 idx++;
             }
             sb.AppendLine("#EXT-X-ENDLIST");
+
+            // Pre-encode seg_0 and seg_1 immediately into RAM while the client parses the playlist
+            ScheduleHlsPrefetch(v, 0, idx, segLen, mode, quality);
+
             ctx.Response.ContentType = "application/vnd.apple.mpegurl";
             ctx.Response.Headers["Cache-Control"] = "no-cache";
             await ctx.Response.WriteAsync(sb.ToString());
@@ -1980,44 +1998,111 @@ public sealed class ServerCore
 
         if (fileReq.StartsWith("seg_") && fileReq.EndsWith(".ts") && int.TryParse(fileReq[4..^3], out int segIdx) && segIdx >= 0)
         {
-            var cacheKey = $"{id}_{segIdx}_{mode}_{quality}";
             ctx.Response.ContentType = "video/MP2T";
             ctx.Response.Headers["Cache-Control"] = "public, max-age=3600";
 
-            byte[]? cached;
-            lock (_segLock) _segCache.TryGetValue(cacheKey, out cached);
-            if (cached != null)
-            {
-                await ctx.Response.Body.WriteAsync(cached, ctx.RequestAborted);
-                return;
-            }
-
-            string inputSpec = v.FullPath;
-            if (v.SourceType == "rclone")
-            {
-                var (u, err) = await Rclone.GetInternalUrlAsync(v);
-                if (u == null) { ctx.Response.StatusCode = 502; await ctx.Response.WriteAsync(err); return; }
-                inputSpec = u;
-            }
-
             var meta = await ProbeMetaAsync(v);
-            var enc = GetBestEncoder();
-            bool canCopy = mode != "transcode" && enc == "libx264" && meta.Codec == "h264" && (meta.PixFmt == "yuv420p" || string.IsNullOrEmpty(meta.PixFmt));
+            int totalSegs = Math.Max(1, (int)Math.Ceiling(meta.Duration / segLen));
 
-            var data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, enc, canCopy, quality, ctx.RequestAborted);
-            if (data.Length == 0 && !ctx.RequestAborted.IsCancellationRequested && (enc != "libx264" || canCopy))
-            {
-                data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, "libx264", false, quality, ctx.RequestAborted);
-            }
+            // Kick off 2-segment RAM lookahead immediately so next segments serve at full line speed (0ms wait!)
+            ScheduleHlsPrefetch(v, segIdx + 1, totalSegs, segLen, mode, quality);
+
+            var data = await GetOrBuildHlsSegmentAsync(v, segIdx, segLen, mode, quality, ctx.RequestAborted);
             if (data.Length > 0)
             {
-                PutSegCache(cacheKey, data);
                 await ctx.Response.Body.WriteAsync(data, ctx.RequestAborted);
             }
             return;
         }
 
         ctx.Response.StatusCode = 404;
+    }
+
+    private void ScheduleHlsPrefetch(VideoItem v, int startIdx, int totalSegs, double segLen, string mode, string quality)
+    {
+        for (int offset = 0; offset < 2; offset++)
+        {
+            int nextIdx = startIdx + offset;
+            if (nextIdx >= totalSegs) break;
+            var key = $"{v.Id}_{nextIdx}_{mode}_{quality}";
+            lock (_segLock)
+            {
+                if (_segCache.ContainsKey(key) || _segInFlight.ContainsKey(key)) continue;
+            }
+            _ = Task.Run(() => GetOrBuildHlsSegmentAsync(v, nextIdx, segLen, mode, quality, CancellationToken.None));
+        }
+    }
+
+    private Task<byte[]> GetOrBuildHlsSegmentAsync(VideoItem v, int segIdx, double segLen, string mode, string quality, CancellationToken ct)
+    {
+        var cacheKey = $"{v.Id}_{segIdx}_{mode}_{quality}";
+        Task<byte[]> task;
+        lock (_segLock)
+        {
+            if (_segCache.TryGetValue(cacheKey, out var cached))
+                return Task.FromResult(cached);
+
+            if (_segInFlight.TryGetValue(cacheKey, out var existing))
+            {
+                task = existing;
+            }
+            else
+            {
+                task = BuildAndCacheHlsSegmentCoreAsync(v, segIdx, segLen, mode, quality, cacheKey);
+                _segInFlight[cacheKey] = task;
+            }
+        }
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
+    }
+
+    private async Task<byte[]> BuildAndCacheHlsSegmentCoreAsync(VideoItem v, int segIdx, double segLen, string mode, string quality, string cacheKey)
+    {
+        try
+        {
+            await _hlsEncodeSem.WaitAsync();
+            try
+            {
+                lock (_segLock)
+                {
+                    if (_segCache.TryGetValue(cacheKey, out var cached)) return cached;
+                }
+
+                string inputSpec = v.FullPath;
+                if (v.SourceType == "rclone")
+                {
+                    var (u, _) = await Rclone.GetInternalUrlAsync(v);
+                    if (u == null) return [];
+                    inputSpec = u;
+                }
+
+                var meta = await ProbeMetaAsync(v);
+                var enc = GetBestEncoder();
+                bool canCopy = mode != "transcode" && enc == "libx264" && meta.Codec == "h264" && (meta.PixFmt == "yuv420p" || string.IsNullOrEmpty(meta.PixFmt));
+
+                var data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, enc, canCopy, quality, CancellationToken.None);
+                if (data.Length == 0 && (enc != "libx264" || canCopy))
+                {
+                    data = await RunFfmpegSegmentAsync(inputSpec, segIdx * segLen, segLen, "libx264", false, quality, CancellationToken.None);
+                }
+                if (data.Length > 0)
+                {
+                    PutSegCache(cacheKey, data);
+                }
+                return data;
+            }
+            finally
+            {
+                _hlsEncodeSem.Release();
+            }
+        }
+        catch
+        {
+            return [];
+        }
+        finally
+        {
+            lock (_segLock) _segInFlight.Remove(cacheKey);
+        }
     }
 
     private void PutSegCache(string key, byte[] data)
@@ -2099,5 +2184,29 @@ public sealed class ServerCore
         {
             return [];
         }
+    }
+
+    private static bool IsPrivateOrLoopbackIP(System.Net.IPAddress? ip)
+    {
+        if (ip == null) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (System.Net.IPAddress.IsLoopback(ip)) return true;
+
+        var bytes = ip.GetAddressBytes();
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && bytes.Length == 4)
+        {
+            if (bytes[0] == 10) return true;
+            if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return true;
+            if (bytes[0] == 192 && bytes[1] == 168) return true;
+            if (bytes[0] == 169 && bytes[1] == 254) return true;
+            return false;
+        }
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && bytes.Length == 16)
+        {
+            // Link-local fe80::/10 or Unique Local fc00::/7
+            if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true;
+            if ((bytes[0] & 0xfe) == 0xfc) return true;
+        }
+        return false;
     }
 }

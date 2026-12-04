@@ -195,7 +195,11 @@ struct MainFeedView: View {
         .sheet(isPresented: $store.showServerConnect) {
             ServerConnectView()
                 .environmentObject(store)
-                .interactiveDismissDisabled(!store.isConnected && store.serverURL.isEmpty)
+                .interactiveDismissDisabled(!store.isConnected && store.serverURL.isEmpty && !store.hasReadyDirectCloud)
+        }
+        .sheet(isPresented: $store.showDirectCloudSetup) {
+            DirectCloudSetupSheet()
+                .environmentObject(store)
         }
     }
 
@@ -411,7 +415,7 @@ struct MainFeedView: View {
                         .background(Capsule().fill(.black.opacity(0.32)))
                         .allowsHitTesting(false)
 
-                    if store.activeRoute == .remote {
+                    if store.activeRoute == .directCloud {
                         Button {
                             bumpLandscapeHUD()
                             Haptics.light()
@@ -419,9 +423,9 @@ struct MainFeedView: View {
                             store.showControlSheet = true
                         } label: {
                             HStack(spacing: 3) {
-                                Image(systemName: "globe")
+                                Image(systemName: "icloud.fill")
                                     .font(.system(size: 9, weight: .bold))
-                                Text("外网·\(store.remoteQuality.shortTitle)")
+                                Text("直连网盘")
                                     .font(.system(size: 10, weight: .bold))
                             }
                             .foregroundStyle(.orange)
@@ -478,51 +482,73 @@ struct MainFeedView: View {
 
     private var emptyStateView: some View {
         VStack(spacing: 14) {
-            Image(systemName: store.isConnected ? "film.stack" : "wifi.exclamationmark")
-                .font(.system(size: 34, weight: .medium))
-                .foregroundStyle(.white.opacity(0.88))
-                .frame(width: 72, height: 72)
-                .liquidGlass(cornerRadius: 36, tint: .white.opacity(0.12))
+            if store.isDirectScanning {
+                ProgressView()
+                    .scaleEffect(1.3)
+                    .tint(.cyan)
+                    .frame(width: 72, height: 72)
+                    .liquidGlass(cornerRadius: 36, tint: .cyan.opacity(0.16))
 
-            Text(store.isConnected ? "当前列表没有可播放视频" : "尚未连接到电脑服务端")
-                .font(.system(size: 17, weight: .bold))
-                .foregroundStyle(.white)
-
-            Text(store.isConnected ? "可切换顶部筛选、添加本地或 Rclone 网盘目录" : "请确认 Windows 电脑已运行 TikTokLAN.exe")
-                .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.62))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
-
-            HStack(spacing: 10) {
-                if store.isConnected {
-                    Button("查看全部") {
-                        store.setFilter(.all)
-                    }
-                    .font(.system(size: 13, weight: .semibold))
+                Text("正在扫描直连网盘目录...")
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.12))
 
-                    Button("片源与网盘") {
-                        store.activeSheetTab = .sources
-                        store.showControlSheet = true
-                    }
-                    .font(.system(size: 13, weight: .semibold))
+                Text(store.directScanStatus.isEmpty ? "正在按需拉取选定文件夹（首次扫描后将自动缓存秒开）" : store.directScanStatus)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            } else {
+                Image(systemName: store.isConnected ? "film.stack" : "wifi.exclamationmark")
+                    .font(.system(size: 34, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 72, height: 72)
+                    .liquidGlass(cornerRadius: 36, tint: .white.opacity(0.12))
+
+                Text(store.isConnected ? "当前列表没有可播放视频" : "尚未连接到服务端或直连网盘")
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .liquidGlass(cornerRadius: 999, tint: .blue.opacity(0.32))
-                } else {
-                    Button("搜索并连接电脑") {
-                        store.showServerConnect = true
+
+                Text(store.isConnected ? "可切换顶部筛选、添加局域网目录或直连网盘文件夹" : "在家可连电脑端 TikTokLAN，外出可配置直连网盘")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+
+                HStack(spacing: 10) {
+                    if store.isConnected {
+                        Button("查看全部") {
+                            store.setFilter(.all)
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .liquidGlass(cornerRadius: 999, tint: .white.opacity(0.12))
+
+                        Button(store.activeRoute == .directCloud ? "管理直连目录" : "片源与网盘") {
+                            if store.activeRoute == .directCloud {
+                                store.showDirectCloudSetup = true
+                            } else {
+                                store.activeSheetTab = .sources
+                                store.showControlSheet = true
+                            }
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .liquidGlass(cornerRadius: 999, tint: .blue.opacity(0.32))
+                    } else {
+                        Button("连接电脑 / 直连网盘") {
+                            store.showServerConnect = true
+                        }
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 11)
+                        .liquidGlass(cornerRadius: 999, tint: .blue.opacity(0.36))
                     }
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 11)
-                    .liquidGlass(cornerRadius: 999, tint: .blue.opacity(0.36))
                 }
             }
         }

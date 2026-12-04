@@ -113,7 +113,13 @@ struct VideoItem: Identifiable, Codable, Hashable {
     // Matched external subtitles
     let subtitles: [SubtitleItem]?
 
-    var isCloud: Bool { sourceType == "rclone" }
+    // Direct Cloud Mode metadata (optional, nil for LAN server videos)
+    let directStreamURL: String?
+    let directAccountId: String?
+    let directFileId: String?
+
+    var isCloud: Bool { sourceType == "rclone" || sourceType == "directCloud" }
+    var isDirectCloud: Bool { sourceType == "directCloud" }
     var isCollection: Bool { !(collectionId ?? "").isEmpty }
     var isSeries: Bool { collectionType == "series" }
     var isCollectionFullyWatched: Bool { collectionWatched ?? watched }
@@ -223,7 +229,7 @@ struct HistoryEntry: Identifiable, Codable, Hashable {
 
     var isDeleted: Bool { status == "deleted" }
     var isLoading: Bool { status == "loading" }
-    var isCloud: Bool { sourceType == "rclone" }
+    var isCloud: Bool { sourceType == "rclone" || sourceType == "directCloud" }
     var isSeries: Bool { collectionType == "series" }
 
     var displayTitle: String {
@@ -386,56 +392,108 @@ enum VideoFillMode: String {
 enum RoutePreference: String, CaseIterable, Identifiable {
     case auto = "auto"
     case forceLAN = "lan"
-    case forceRemote = "remote"
+    case forceDirectCloud = "direct"
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .auto: return "自动"
         case .forceLAN: return "局域网"
-        case .forceRemote: return "外网"
+        case .forceDirectCloud: return "直连网盘"
         }
     }
     var detailTitle: String {
         switch self {
         case .auto: return "自动（局域网优先）"
         case .forceLAN: return "强制局域网"
-        case .forceRemote: return "强制外网 FRP"
+        case .forceDirectCloud: return "强制直连网盘"
         }
     }
 }
 
 enum ActiveRoute: String {
     case lan = "lan"
-    case remote = "remote"
+    case directCloud = "direct"
 
-    var title: String { self == .lan ? "局域网原画" : "外网 FRP" }
+    var title: String { self == .lan ? "局域网原画" : "外网直连" }
 }
 
-enum RemoteQualityPreset: String, CaseIterable, Identifiable {
-    case saver720p = "720p"
-    case smooth1080p = "1080p"
-    case high1080p = "high"
-    case original = "original"
+enum DirectCloudKind: String, Codable, CaseIterable, Identifiable {
+    case googleDrive = "googleDrive"
+    case webdav = "webdav"
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .saver720p: return "720p 极速 (2M)"
-        case .smooth1080p: return "1080p 流畅 (4M)"
-        case .high1080p: return "1080p 高清 (8M)"
-        case .original: return "原画直出"
+        case .googleDrive: return "Google Drive"
+        case .webdav: return "WebDAV（123 / OpenList）"
         }
     }
     var shortTitle: String {
-        switch self {
-        case .saver720p: return "720p"
-        case .smooth1080p: return "1080p"
-        case .high1080p: return "高清"
-        case .original: return "原画"
+        self == .googleDrive ? "Google Drive" : "WebDAV"
+    }
+    var iconName: String {
+        self == .googleDrive ? "externaldrive.badge.icloud" : "server.rack"
+    }
+}
+
+struct DirectCloudAccount: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var name: String
+    var kind: DirectCloudKind
+    var clientId: String = ""
+    var clientSecret: String = ""
+    var refreshToken: String = ""
+    var rootFolderId: String = ""
+    var teamDrive: String = ""
+    var webdavURL: String = ""
+    var username: String = ""
+    var password: String = ""
+
+    var subtitleText: String {
+        switch kind {
+        case .googleDrive:
+            let tail = clientId.count > 12 ? String(clientId.prefix(12)) + "…" : (clientId.isEmpty ? "OAuth2 直连" : clientId)
+            return "Google Drive · \(tail)"
+        case .webdav:
+            let clean = webdavURL.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+            return "WebDAV · \(clean)"
         }
     }
-    var queryValue: String { rawValue }
+}
+
+struct DirectCloudFolder: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var accountId: String
+    var name: String
+    var folderIdOrPath: String
+    var enabled: Bool = true
+}
+
+struct DirectCloudBrowseItem: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let isDir: Bool
+    let size: Int64
+}
+
+struct DirectExportAccountDTO: Codable {
+    let name: String
+    let kind: String
+    let clientId: String?
+    let clientSecret: String?
+    let refreshToken: String?
+    let rootFolderId: String?
+    let teamDrive: String?
+    let webdavURL: String?
+    let username: String?
+    let password: String?
+}
+
+struct DirectExportResponse: Codable {
+    let ok: Bool
+    let error: String?
+    let accounts: [DirectExportAccountDTO]?
 }
 
 enum SheetTab: String, CaseIterable, Identifiable {

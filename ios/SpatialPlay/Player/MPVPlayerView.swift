@@ -115,6 +115,7 @@ private final class MPVCore: @unchecked Sendable {
 
     // Subtitle state preserved across orientation reinit
     private var externalSubtitles: [(url: String, label: String)] = []
+    private var currentHTTPHeaders: [String] = []
     private var currentSubStyle: SubtitleStyleSettings = .default
     private var currentSubDelay: Double = 0
     private var desiredSid: Int? = nil // nil = auto, 0 = off, >0 = explicit sid
@@ -141,7 +142,8 @@ private final class MPVCore: @unchecked Sendable {
         externalSubs: [(url: String, label: String)],
         subStyle: SubtitleStyleSettings,
         subDelay: Double,
-        startPosition: Double = 0
+        startPosition: Double = 0,
+        httpHeaders: [String] = []
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -151,6 +153,7 @@ private final class MPVCore: @unchecked Sendable {
             self.currentMuted = muted
             self.currentWID = metalLayerBitPattern
             self.externalSubtitles = externalSubs
+            self.currentHTTPHeaders = httpHeaders
             self.currentSubStyle = subStyle
             self.currentSubDelay = subDelay
             self.desiredSid = nil
@@ -159,6 +162,8 @@ private final class MPVCore: @unchecked Sendable {
                 self.initHandle(wid: metalLayerBitPattern)
             }
             guard let handle = self.mpv, !self.destroyed else { return }
+
+            mpv_set_property_string(handle, "http-header-fields", httpHeaders.joined(separator: ","))
 
             // Strict Single-Audio-Owner guard: inactive/preloaded slots MUST be both muted AND paused!
             var muteFlag: Int32 = (!active || muted) ? 1 : 0
@@ -457,6 +462,8 @@ private final class MPVCore: @unchecked Sendable {
             mpv_set_property(newHandle, "pause", MPV_FORMAT_FLAG, &shouldPause)
             self.isPausedState = (shouldPause != 0)
 
+            mpv_set_property_string(newHandle, "http-header-fields", self.currentHTTPHeaders.joined(separator: ","))
+
             let startOpt = String(format: "start=%.3f", pos)
             self.sendCommand(newHandle, ["loadfile", urlStr, "replace", "-1", startOpt])
         }
@@ -716,6 +723,7 @@ final class VideoSurfaceContainerView: UIView {
     }
 
     private var currentURL: URL?
+    private var currentHTTPHeaders: [String] = []
     private var usingAVPlayer: Bool = false
     private var isActiveSlot: Bool = false
     private var desiredMuted: Bool = true
@@ -796,7 +804,8 @@ final class VideoSurfaceContainerView: UIView {
         externalSubtitles: [(url: String, label: String)] = [],
         subStyle: SubtitleStyleSettings = .default,
         subDelay: Double = 0,
-        startPosition: Double = 0
+        startPosition: Double = 0,
+        httpHeaders: [String] = []
     ) {
         desiredMuted = muted
         desiredFillMode = fillMode
@@ -810,7 +819,7 @@ final class VideoSurfaceContainerView: UIView {
         let shouldUseAV = true
         #endif
 
-        if currentURL == url && usingAVPlayer == shouldUseAV {
+        if currentURL == url && usingAVPlayer == shouldUseAV && currentHTTPHeaders == httpHeaders {
             setActive(active)
             setMuted(muted)
             setFillMode(fillMode)
@@ -821,6 +830,7 @@ final class VideoSurfaceContainerView: UIView {
         }
 
         currentURL = url
+        currentHTTPHeaders = httpHeaders
         usingAVPlayer = shouldUseAV
 
         if shouldUseAV {
@@ -844,7 +854,8 @@ final class VideoSurfaceContainerView: UIView {
                 externalSubs: externalSubtitles,
                 subStyle: subStyle,
                 subDelay: subDelay,
-                startPosition: startPosition
+                startPosition: startPosition,
+                httpHeaders: httpHeaders
             )
             #endif
         }
@@ -852,6 +863,7 @@ final class VideoSurfaceContainerView: UIView {
 
     func clear() {
         currentURL = nil
+        currentHTTPHeaders = []
         isActiveSlot = false
         teardownAVPlayer()
         #if canImport(Libmpv) && !targetEnvironment(simulator)

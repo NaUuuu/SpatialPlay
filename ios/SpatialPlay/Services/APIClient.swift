@@ -34,6 +34,9 @@ final class APIClient {
     }
 
     func streamURL(for item: VideoItem, forceSmoothHLS: Bool, hlsQuality: String = "1080p") -> URL? {
+        if let direct = item.directStreamURL, !direct.isEmpty {
+            return URL(string: direct)
+        }
         if forceSmoothHLS {
             let q = hlsQuality.isEmpty ? "1080p" : hlsQuality
             return URL(string: "\(baseURL)/api/hls/\(item.id)/index.m3u8?mode=transcode&q=\(q)")
@@ -66,8 +69,12 @@ final class APIClient {
         return URL(string: baseURL + sub.url)
     }
 
-    func fetchSubtitleText(url: URL) async throws -> String {
-        let (data, resp) = try await session.data(from: url)
+    func fetchSubtitleText(url: URL, headers: [String: String] = [:]) async throws -> String {
+        var req = URLRequest(url: url)
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
@@ -76,6 +83,10 @@ final class APIClient {
         let gbEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
         if let gb = String(data: data, encoding: String.Encoding(rawValue: gbEnc)) { return gb }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    func exportDirectAccounts() async throws -> DirectExportResponse {
+        try await get("/api/rclone/export-direct")
     }
 
     private func get<T: Decodable>(_ path: String) async throws -> T {

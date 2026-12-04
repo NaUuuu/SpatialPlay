@@ -278,6 +278,172 @@ public sealed class RcloneManager
         return (true, list, "");
     }
 
+    private async Task<string> RevealRclonePasswordAsync(string? customExe, string obscured, CancellationToken ct)
+    {
+        var raw = (obscured ?? "").Trim();
+        if (string.IsNullOrEmpty(raw)) return "";
+        var exe = ResolveRcloneExe(customExe);
+        if (exe == null) return raw;
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            psi.ArgumentList.Add("reveal");
+            psi.ArgumentList.Add(raw);
+            using var proc = Process.Start(psi);
+            if (proc == null) return raw;
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            var outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+            await proc.WaitForExitAsync(cts.Token);
+            var revealed = (await outTask).TrimEnd('\r', '\n');
+            if (proc.ExitCode == 0 && !string.IsNullOrEmpty(revealed))
+                return revealed;
+        }
+        catch { }
+        return raw;
+    }
+
+    /// <summary>
+    /// Extracts Google Drive OAuth2 and WebDAV credentials from local rclone.conf files
+    /// so the iOS app can import them over LAN with one tap for external Direct Cloud Mode.
+    /// </summary>
+    public async Task<(bool Ok, List<DirectExportAccount> Accounts, string Error)> ExportDirectAccountsAsync(CancellationToken ct = default)
+    {
+        var accounts = new List<DirectExportAccount>();
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var (cfgs, _) = _core.GetRcloneSnapshot();
+        var confFiles = new List<(string ConfPath, string? Exe)>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var cfg in cfgs.Where(c => c.Enabled && !string.IsNullOrWhiteSpace(c.ConfigPath)))
+        {
+            if (File.Exists(cfg.ConfigPath) && seenPaths.Add(cfg.ConfigPath))
+                confFiles.Add((cfg.ConfigPath, cfg.RcloneExe));
+        }
+        if (confFiles.Count == 0)
+        {
+            foreach (var p in DetectLocalConfFiles())
+            {
+                if (File.Exists(p) && seenPaths.Add(p))
+                    confFiles.Add((p, null));
+            }
+        }
+        if (confFiles.Count == 0)
+            return (false, accounts, "电脑端尚未配置或未检测到 rclone.conf 文件");
+
+        foreach (var (confPath, customExe) in confFiles)
+        {
+            try
+            {
+                var sections = new List<(string Name, Dictionary<string, string> Kv)>();
+                Dictionary<string, string>? current = null;
+                foreach (var rawLine in await File.ReadAllLinesAsync(confPath, ct))
+                {
+                    var line = rawLine.Trim();
+                    if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith(';')) continue;
+                    if (line.StartsWith('[') && line.EndsWith(']'))
+                    {
+                        var secName = line[1..^1].Trim();
+                        if (!string.IsNullOrEmpty(secName))
+                        {
+                            current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            sections.Add((secName, current));
+                        }
+                        continue;
+                    }
+                    if (current != null)
+                    {
+                        var eq = line.IndexOf('=');
+                        if (eq > 0)
+                        {
+                            var k = line[..eq].Trim();
+                            var v = line[(eq + 1)..].Trim();
+                            current[k] = v;
+                        }
+                    }
+                }
+
+                foreach (var (secName, kv) in sections)
+                {
+                    kv.TryGetValue("type", out var type);
+                    type = (type ?? "").Trim().ToLowerInvariant();
+                    if (type == "drive")
+                    {
+                        kv.TryGetValue("client_id", out var clientId);
+                        kv.TryGetValue("client_secret", out var clientSecret);
+                        kv.TryGetValue("token", out var tokenJson);
+                        kv.TryGetValue("root_folder_id", out var rootFolderId);
+                        kv.TryGetValue("team_drive", out var teamDrive);
+
+                        var refreshToken = "";
+                        if (!string.IsNullOrWhiteSpace(tokenJson))
+                        {
+                            try
+                            {
+                                using var doc = JsonDocument.Parse(tokenJson);
+                                if (doc.RootElement.TryGetProperty("refresh_token", out var rt))
+                                    refreshToken = rt.GetString() ?? "";
+                            }
+                            catch { }
+                        }
+                        if (string.IsNullOrWhiteSpace(refreshToken)) continue;
+
+                        var dedup = $"gdrive|{secName}|{clientId}|{refreshToken}";
+                        if (!seenKeys.Add(dedup)) continue;
+
+                        accounts.Add(new DirectExportAccount
+                        {
+                            Name = secName,
+                            Kind = "googleDrive",
+                            ClientId = (clientId ?? "").Trim(),
+                            ClientSecret = (clientSecret ?? "").Trim(),
+                            RefreshToken = refreshToken.Trim(),
+                            RootFolderId = (rootFolderId ?? "").Trim(),
+                            TeamDrive = (teamDrive ?? "").Trim()
+                        });
+                    }
+                    else if (type == "webdav")
+                    {
+                        kv.TryGetValue("url", out var url);
+                        kv.TryGetValue("user", out var user);
+                        kv.TryGetValue("pass", out var obscuredPass);
+                        url = (url ?? "").Trim();
+                        if (string.IsNullOrWhiteSpace(url)) continue;
+
+                        var plainPass = await RevealRclonePasswordAsync(customExe, obscuredPass ?? "", ct);
+                        var dedup = $"webdav|{secName}|{url}|{user}";
+                        if (!seenKeys.Add(dedup)) continue;
+
+                        accounts.Add(new DirectExportAccount
+                        {
+                            Name = secName,
+                            Kind = "webdav",
+                            WebdavURL = url,
+                            Username = (user ?? "").Trim(),
+                            Password = plainPass
+                        });
+                    }
+                }
+            }
+            catch { }
+        }
+
+        if (accounts.Count == 0)
+            return (false, accounts, "rclone.conf 中未找到可导出的 Google Drive 或 WebDAV 节点");
+
+        return (true, accounts, "");
+    }
+
     private static string FormatTarget(string remote, string remotePath)
     {
         var r = remote.Trim().TrimEnd(':');

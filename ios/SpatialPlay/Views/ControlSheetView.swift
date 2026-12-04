@@ -69,7 +69,7 @@ struct ControlSheetView: View {
                             store.showServerConnect = true
                         }
                     } label: {
-                        Label("线路/地址", systemImage: store.activeRoute == .remote ? "globe" : "desktopcomputer")
+                        Label("线路/地址", systemImage: store.activeRoute == .directCloud ? "icloud.fill" : "desktopcomputer")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -207,23 +207,23 @@ struct ControlSheetView: View {
                 }
             }
 
-            // Adaptive / Manual Route Switcher Card (LAN vs Remote FRP)
+            // Adaptive / Manual Route Switcher Card (LAN vs Mobile Direct Cloud)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(store.activeRoute == .lan ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text("当前线路：\(store.activeRoute == .lan ? "局域网原画直连" : "外网 FRP · \(store.remoteQuality.shortTitle)")")
+                    Text("当前线路：\(store.activeRoute == .lan ? "局域网原画直连" : "外网直连网盘（免电脑）")")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                     Spacer()
-                    if store.isSwitchingRoute {
+                    if store.isSwitchingRoute || store.isDirectScanning {
                         ProgressView().scaleEffect(0.75)
                     } else {
-                        Button("配置外网") {
+                        Button("管理直连网盘") {
                             store.showControlSheet = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                store.showServerConnect = true
+                                store.showDirectCloudSetup = true
                             }
                         }
                         .font(.system(size: 11, weight: .semibold))
@@ -241,37 +241,21 @@ struct ControlSheetView: View {
                 }
                 .pickerStyle(.segmented)
 
-                if store.activeRoute == .remote || !store.remoteServerURL.isEmpty {
-                    HStack(spacing: 8) {
-                        Text("外网流畅画质")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.68))
-                        Spacer()
-                        Menu {
-                            ForEach(RemoteQualityPreset.allCases) { preset in
-                                Button {
-                                    store.setRemoteQuality(preset)
-                                } label: {
-                                    Label(preset.title, systemImage: store.remoteQuality == preset ? "checkmark" : "circle")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(store.remoteQuality.title)
-                                    .font(.system(size: 11, weight: .bold))
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9, weight: .bold))
-                            }
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(.orange.opacity(0.18)))
-                        }
-                    }
+                HStack(spacing: 6) {
+                    Image(systemName: store.activeRoute == .lan ? "bolt.shield.fill" : "icloud.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(store.activeRoute == .lan ? .green : .orange)
+                    Text(
+                        store.activeRoute == .lan
+                        ? "局域网模式下手机直连网盘已完全休眠，零额外性能开销"
+                        : "已直连 \(store.directFolders.filter(\.enabled).count) 个选定网盘目录（不依赖电脑开机）"
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.62))
                 }
             }
             .padding(13)
-            .sheetCardStyle(cornerRadius: 20, tint: store.activeRoute == .remote ? .orange.opacity(0.14) : .white.opacity(0.08), borderOpacity: 0.22)
+            .sheetCardStyle(cornerRadius: 20, tint: store.activeRoute == .directCloud ? .orange.opacity(0.14) : .white.opacity(0.08), borderOpacity: 0.22)
 
             VStack(spacing: 0) {
                 prefRow(title: "查看已看列表", subtitle: "单独浏览历史已看视频") {
@@ -380,73 +364,105 @@ struct ControlSheetView: View {
 
     private var sourcesTab: some View {
         VStack(spacing: 14) {
-            RcloneManagerView()
-                .environmentObject(store)
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("本地电脑视频目录", systemImage: "folder.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.82))
+            if store.activeRoute == .directCloud {
+                DirectCloudManagerSection()
+                    .environmentObject(store)
+            } else {
+                // Quick banner to configure Mobile Direct Cloud (1-tap LAN credential import!)
+                HStack(spacing: 10) {
+                    Image(systemName: "icloud.and.arrow.down.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("外网手机直连网盘（免电脑）")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                        Text("可一键导入电脑 rclone.conf，外出时自动切直连")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
                     Spacer()
-                    Button("扫描本地") {
-                        Task { await store.rescanServer(includeCloud: false) }
-                    }
-                    .font(.system(size: 12, weight: .semibold))
-                }
-
-                if store.rootDirs.isEmpty {
-                    Text("尚未添加本地文件夹")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.5))
-                } else {
-                    ForEach(store.rootDirs, id: \.self) { dir in
-                        HStack {
-                            Text(dir)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("移除") {
-                                Task {
-                                    if let res = try? await store.api.manageLocalDir(action: "remove", dir: dir), res.ok {
-                                        await store.refreshVideos(resetFeed: false)
-                                    }
-                                }
-                            }
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.red.opacity(0.9))
-                        }
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06)))
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    TextField("输入电脑本地路径 如 D:\\Videos", text: $newLocalDir)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12))
-                    Button("添加") {
-                        let d = newLocalDir.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !d.isEmpty else { return }
-                        Task {
-                            if let res = try? await store.api.manageLocalDir(action: "add", dir: d) {
-                                if res.ok {
-                                    newLocalDir = ""
-                                    await store.refreshVideos(resetFeed: false)
-                                    store.showToast("已添加本地目录")
-                                } else {
-                                    store.showToast(res.error ?? "路径无效")
-                                }
-                            }
+                    Button("配置") {
+                        store.showControlSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            store.showDirectCloudSetup = true
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(.orange)
                     .controlSize(.small)
                 }
+                .padding(13)
+                .sheetCardStyle(cornerRadius: 20, tint: .orange.opacity(0.10), borderOpacity: 0.24)
+
+                RcloneManagerView()
+                    .environmentObject(store)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("本地电脑视频目录", systemImage: "folder.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.82))
+                        Spacer()
+                        Button("扫描本地") {
+                            Task { await store.rescanServer(includeCloud: false) }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                    }
+
+                    if store.rootDirs.isEmpty {
+                        Text("尚未添加本地文件夹")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.5))
+                    } else {
+                        ForEach(store.rootDirs, id: \.self) { dir in
+                            HStack {
+                                Text(dir)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button("移除") {
+                                    Task {
+                                        if let res = try? await store.api.manageLocalDir(action: "remove", dir: dir), res.ok {
+                                            await store.refreshVideos(resetFeed: false)
+                                        }
+                                    }
+                                }
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.red.opacity(0.9))
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06)))
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("输入电脑本地路径 如 D:\\Videos", text: $newLocalDir)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                        Button("添加") {
+                            let d = newLocalDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !d.isEmpty else { return }
+                            Task {
+                                if let res = try? await store.api.manageLocalDir(action: "add", dir: d) {
+                                    if res.ok {
+                                        newLocalDir = ""
+                                        await store.refreshVideos(resetFeed: false)
+                                        store.showToast("已添加本地目录")
+                                    } else {
+                                        store.showToast(res.error ?? "路径无效")
+                                    }
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(14)
+                .sheetCardStyle(cornerRadius: 20, tint: .white.opacity(0.07), borderOpacity: 0.16)
             }
-            .padding(14)
-            .sheetCardStyle(cornerRadius: 20, tint: .white.opacity(0.07), borderOpacity: 0.16)
         }
     }
 

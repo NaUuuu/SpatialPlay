@@ -25,6 +25,8 @@ struct FeedPagerView: UIViewControllerRepresentable {
 final class VideoFeedCell: UICollectionViewCell {
     static let reuseID = "VideoFeedCell"
     let playerContainer = VideoSurfaceContainerView()
+    var representedVideoId: String?
+    var headerLoadTask: Task<Void, Never>?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -41,6 +43,9 @@ final class VideoFeedCell: UICollectionViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        headerLoadTask?.cancel()
+        headerLoadTask = nil
+        representedVideoId = nil
         playerContainer.setActive(false)
     }
 }
@@ -363,6 +368,10 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
         guard store.feedVideos.indices.contains(indexPath.item) else { return cell }
 
         let item = store.feedVideos[indexPath.item]
+        cell.headerLoadTask?.cancel()
+        cell.headerLoadTask = nil
+        cell.representedVideoId = item.id
+
         let useSmooth = store.shouldUseSmoothHLS(for: item)
         let hlsQ = store.effectiveHLSQuality
         if let url = store.api.streamURL(for: item, forceSmoothHLS: useSmooth, hlsQuality: hlsQ) {
@@ -376,17 +385,7 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
             }
             let savedDelay = store.savedDelay(for: item)
             let startPos = store.resumePosition(for: item)
-            cell.playerContainer.load(
-                url: url,
-                useHLSFallback: false, // libmpv plays both direct stream & transcoded HLS natively while preserving full libass subtitles & speed HUD!
-                active: isCurrent,
-                muted: store.isMuted,
-                fillMode: store.fillMode,
-                externalSubtitles: extSubs,
-                subStyle: store.subtitleStyle,
-                subDelay: savedDelay,
-                startPosition: startPos
-            )
+
             cell.playerContainer.onTimeUpdate = { [weak self] pos, dur in
                 guard let self, !self.store.isScrubbing, self.store.currentIndex == indexPath.item else { return }
                 self.store.handlePlaybackTimeUpdate(position: pos, duration: dur)
@@ -405,6 +404,50 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
             cell.playerContainer.onSubtitleTracksUpdated = { [weak self] tracks in
                 guard let self, self.store.currentIndex == indexPath.item else { return }
                 self.store.activeSubtitleTracks = tracks
+            }
+
+            if item.isDirectCloud {
+                let targetId = item.id
+                let muted = store.isMuted
+                let fillMode = store.fillMode
+                let subStyle = store.subtitleStyle
+                cell.headerLoadTask = Task { [weak self, weak cell] in
+                    guard let self else { return }
+                    let headers = await self.store.directMPVHeaders(for: item)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let cell, cell.representedVideoId == targetId else { return }
+                        let activeNow = (indexPath.item == self.store.currentIndex)
+                        if activeNow {
+                            VideoSurfaceContainerView.silenceAllExcept(cell.playerContainer)
+                        }
+                        cell.playerContainer.load(
+                            url: url,
+                            useHLSFallback: false,
+                            active: activeNow,
+                            muted: muted,
+                            fillMode: fillMode,
+                            externalSubtitles: extSubs,
+                            subStyle: subStyle,
+                            subDelay: savedDelay,
+                            startPosition: startPos,
+                            httpHeaders: headers
+                        )
+                    }
+                }
+            } else {
+                cell.playerContainer.load(
+                    url: url,
+                    useHLSFallback: false, // libmpv plays both direct stream & transcoded HLS natively while preserving full libass subtitles & speed HUD!
+                    active: isCurrent,
+                    muted: store.isMuted,
+                    fillMode: store.fillMode,
+                    externalSubtitles: extSubs,
+                    subStyle: store.subtitleStyle,
+                    subDelay: savedDelay,
+                    startPosition: startPos,
+                    httpHeaders: []
+                )
             }
         }
         return cell

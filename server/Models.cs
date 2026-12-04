@@ -88,6 +88,20 @@ public sealed class RcloneBrowseEntry
     [JsonPropertyName("size")] public long Size { get; set; }
 }
 
+public sealed class DirectExportAccount
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = ""; // "googleDrive" | "webdav"
+    [JsonPropertyName("clientId")] public string ClientId { get; set; } = "";
+    [JsonPropertyName("clientSecret")] public string ClientSecret { get; set; } = "";
+    [JsonPropertyName("refreshToken")] public string RefreshToken { get; set; } = "";
+    [JsonPropertyName("rootFolderId")] public string RootFolderId { get; set; } = "";
+    [JsonPropertyName("teamDrive")] public string TeamDrive { get; set; } = "";
+    [JsonPropertyName("webdavURL")] public string WebdavURL { get; set; } = "";
+    [JsonPropertyName("username")] public string Username { get; set; } = "";
+    [JsonPropertyName("password")] public string Password { get; set; } = "";
+}
+
 public sealed class RcloneUpdaterStatus
 {
     [JsonPropertyName("installedPath")] public string InstalledPath { get; set; } = "";

@@ -20,7 +20,7 @@ final class PlaybackHUDState: ObservableObject {
 
 @MainActor
 final class AppStore: ObservableObject {
-    // Connection & Adaptive LAN / Remote FRP Routing
+    // Connection & Adaptive LAN / Direct Cloud Routing
     @Published var serverURL: String {
         didSet {
             UserDefaults.standard.set(serverURL, forKey: "sp_serverURL")
@@ -30,20 +30,21 @@ final class AppStore: ObservableObject {
     @Published var lanServerURL: String {
         didSet { UserDefaults.standard.set(lanServerURL, forKey: "sp_lanServerURL") }
     }
-    @Published var remoteServerURL: String {
-        didSet { UserDefaults.standard.set(remoteServerURL, forKey: "sp_remoteServerURL") }
-    }
     @Published var routePreference: RoutePreference {
         didSet { UserDefaults.standard.set(routePreference.rawValue, forKey: "sp_routePreference") }
     }
     @Published var activeRoute: ActiveRoute = .lan
-    @Published var remoteQuality: RemoteQualityPreset {
-        didSet { UserDefaults.standard.set(remoteQuality.rawValue, forKey: "sp_remoteQuality") }
-    }
     @Published var isSwitchingRoute: Bool = false
     @Published var serverName: String = ""
     @Published var isConnected: Bool = false
     @Published var isLoading: Bool = false
+
+    // Direct Cloud Mode (100% dormant when activeRoute == .lan — zero timers, zero scans, zero RAM!)
+    @Published var directAccounts: [DirectCloudAccount] = []
+    @Published var directFolders: [DirectCloudFolder] = []
+    @Published var isDirectScanning: Bool = false
+    @Published var directScanStatus: String = ""
+    @Published var showDirectCloudSetup: Bool = false
 
     // Media, Sources & History
     @Published var allVideos: [VideoItem] = []
@@ -78,6 +79,14 @@ final class AppStore: ObservableObject {
 
     // Non-publishing live progress cache (avoids mutating @Published allVideos/feedVideos every 5s)
     private var liveProgressCache: [String: Double] = [:]
+
+    // Direct Cloud local-only state (loaded lazily ONLY when entering .directCloud!)
+    private var dcStateLoaded: Bool = false
+    private var dcWatchedIDs: Set<String> = []
+    private var dcFavoriteIDs: Set<String> = []
+    private var dcProgressMap: [String: Double] = [:]
+    private var dcCollectionProgress: [String: CollectionProgressEntry] = [:]
+    private var dcHistoryItems: [HistoryEntry] = []
 
     // Forwarding accessors to `hud` (read/write without triggering AppStore.objectWillChange!)
     var currentTime: Double {
@@ -191,16 +200,21 @@ final class AppStore: ObservableObject {
     init() {
         let savedURL = UserDefaults.standard.string(forKey: "sp_serverURL") ?? ""
         let savedLan = UserDefaults.standard.string(forKey: "sp_lanServerURL") ?? savedURL
-        let savedRemote = UserDefaults.standard.string(forKey: "sp_remoteServerURL") ?? ""
         let savedPref = UserDefaults.standard.string(forKey: "sp_routePreference") ?? RoutePreference.auto.rawValue
-        let savedRemoteQ = UserDefaults.standard.string(forKey: "sp_remoteQuality") ?? RemoteQualityPreset.smooth1080p.rawValue
 
         self.serverURL = savedURL
         self.lanServerURL = savedLan
-        self.remoteServerURL = savedRemote
         self.routePreference = RoutePreference(rawValue: savedPref) ?? .auto
-        self.remoteQuality = RemoteQualityPreset(rawValue: savedRemoteQ) ?? .smooth1080p
-        self.api = APIClient(baseURL: savedURL.isEmpty ? savedLan : savedURL)
+        self.api = APIClient(baseURL: savedLan.isEmpty ? savedURL : savedLan)
+
+        if let accData = UserDefaults.standard.data(forKey: "sp_dc_accounts"),
+           let decoded = try? JSONDecoder().decode([DirectCloudAccount].self, from: accData) {
+            self.directAccounts = decoded
+        }
+        if let fldData = UserDefaults.standard.data(forKey: "sp_dc_folders"),
+           let decoded = try? JSONDecoder().decode([DirectCloudFolder].self, from: fldData) {
+            self.directFolders = decoded
+        }
 
         let savedFilter = UserDefaults.standard.string(forKey: "sp_filter") ?? VideoFilter.unwatched.rawValue
         self.currentFilter = VideoFilter(rawValue: savedFilter) ?? .unwatched
@@ -236,7 +250,7 @@ final class AppStore: ObservableObject {
             self.subtitleDelays = delayDict
         }
 
-        if savedURL.isEmpty && savedLan.isEmpty && savedRemote.isEmpty {
+        if savedURL.isEmpty && savedLan.isEmpty && directAccounts.isEmpty {
             self.showServerConnect = true
         }
         startNetworkPathMonitor()
@@ -252,8 +266,8 @@ final class AppStore: ObservableObject {
                 self.isOnWiFiOrEthernet = wifi
                 self.isStrictlyCellular = cellOnly
 
-                // When arriving home on Wi-Fi while on Remote FRP in Auto mode, silently switch back to LAN!
-                if wifi && !wasWiFi && self.routePreference == .auto && self.activeRoute == .remote && self.isConnected {
+                // When arriving home on Wi-Fi while on Direct Cloud in Auto mode, silently switch back to LAN!
+                if wifi && !wasWiFi && self.routePreference == .auto && self.activeRoute == .directCloud && self.isConnected {
                     if Date().timeIntervalSince(self.lastNetworkReturnCheck) > 4.0 {
                         self.lastNetworkReturnCheck = Date()
                         await self.tryReturnToLANIfAvailable()
@@ -264,26 +278,17 @@ final class AppStore: ObservableObject {
         pathMonitor.start(queue: pathMonitorQueue)
     }
 
-    var shouldUseRemoteTranscode: Bool {
-        activeRoute == .remote && remoteQuality != .original && hasFFmpeg
+    var hasReadyDirectCloud: Bool {
+        !directAccounts.isEmpty && directFolders.contains(where: \.enabled)
     }
 
     func shouldUseSmoothHLS(for item: VideoItem) -> Bool {
-        if smoothVideoIDs.contains(item.id) && hasFFmpeg { return true }
-        return shouldUseRemoteTranscode
+        if item.isDirectCloud || activeRoute == .directCloud { return false }
+        return smoothVideoIDs.contains(item.id) && hasFFmpeg
     }
 
     var effectiveHLSQuality: String {
-        activeRoute == .remote ? remoteQuality.queryValue : "1080p"
-    }
-
-    func setRemoteQuality(_ preset: RemoteQualityPreset) {
-        Haptics.light()
-        remoteQuality = preset
-        if activeRoute == .remote {
-            feedReloadToken = UUID()
-            showToast("外网画质已切换为：\(preset.title)")
-        }
+        "1080p"
     }
 
     /// Recomputes cached cleanup lists once when video watched/favorite/cloudReady state actually changes.
@@ -427,9 +432,15 @@ final class AppStore: ObservableObject {
             parsedExternalCues = []
             return
         }
+        let directAccId = currentVideo?.isDirectCloud == true ? currentVideo?.directAccountId : nil
+        let directAccount = directAccId.flatMap { id in directAccounts.first(where: { $0.id == id }) }
         cueParseTask = Task {
             do {
-                let text = try await api.fetchSubtitleText(url: url)
+                var headers: [String: String] = [:]
+                if let acc = directAccount {
+                    headers = (try? await DirectCloudClient.shared.authHeaders(for: acc)) ?? [:]
+                }
+                let text = try await api.fetchSubtitleText(url: url, headers: headers)
                 guard !Task.isCancelled else { return }
                 let cues = SubtitleParser.parse(text: text, ext: sub.ext)
                 await MainActor.run {
@@ -443,40 +454,43 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func directMPVHeaders(for item: VideoItem) async -> [String] {
+        guard item.isDirectCloud,
+              let accId = item.directAccountId,
+              let acc = directAccounts.first(where: { $0.id == accId }) else {
+            return []
+        }
+        return (try? await DirectCloudClient.shared.mpvHeaderFields(for: acc)) ?? []
+    }
+
     private var lastConnectError: String = ""
 
     func startPeriodicSync() {
         syncTimer?.invalidate()
-        let interval: TimeInterval = (activeRoute == .remote) ? 20.0 : 8.0
-        syncTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        guard activeRoute == .lan else { return }
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 await self?.syncSilently()
             }
         }
     }
 
-    func connect(to url: String, name: String = "", asRoute: ActiveRoute? = nil) async -> Bool {
+    func connect(to url: String, name: String = "") async -> Bool {
         let normalized = APIClient.normalize(url)
         guard !normalized.isEmpty else { return false }
-        let timeout: TimeInterval = (asRoute == .remote) ? 10.0 : 4.0
         do {
-            let info = try await api.probeServerInfo(baseURL: normalized, timeout: timeout)
+            let info = try await api.probeServerInfo(baseURL: normalized, timeout: 4.0)
+            releaseDirectCloudMemory()
             api.baseURL = normalized
             serverURL = normalized
-            let detectedRoute = asRoute ?? (Self.looksLikeLAN(normalized) ? .lan : .remote)
-            activeRoute = detectedRoute
-            if detectedRoute == .lan {
-                lanServerURL = normalized
-            } else {
-                remoteServerURL = normalized
-            }
+            lanServerURL = normalized
+            activeRoute = .lan
             serverName = name.isEmpty ? info.name : name
             isConnected = true
             showServerConnect = false
             await refreshVideos(resetFeed: true)
             startPeriodicSync()
-            let routeTag = detectedRoute == .lan ? "局域网原画" : "外网 FRP(\(remoteQuality.shortTitle))"
-            showToast("已连接 \(serverName) · \(routeTag)")
+            showToast("已连接 \(serverName) · 局域网原画")
             return true
         } catch {
             isConnected = false
@@ -487,95 +501,89 @@ final class AppStore: ObservableObject {
     }
 
     /// Zero-False-Positive LAN-First Adaptive Connection Engine:
-    /// - `.forceLAN`: strictly LAN only (saved LAN IP -> UDP discovery).
-    /// - `.forceRemote`: strictly Remote FRP URL only.
+    /// - `.forceLAN`: strictly LAN only (saved LAN IP -> UDP discovery). Direct Cloud stays 100% dormant!
+    /// - `.forceDirectCloud`: directly enters Mobile Direct Cloud Mode (Google Drive / 123 WebDAV).
     /// - `.auto`:
-    ///   1. Strictly Cellular (no Wi-Fi) -> jump directly to Remote FRP.
-    ///   2. On Wi-Fi / Ethernet -> NEVER races WAN! Strictly probes saved LAN IP (2.5s) -> UDP LAN discovery (1.6s)
-    ///      -> 1.2s safety retry on LAN IP. ONLY falls back to Remote FRP if ALL LAN checks fail!
+    ///   1. Strictly Cellular (no Wi-Fi) + configured Direct Cloud -> jump straight to Direct Cloud.
+    ///   2. On Wi-Fi / Ethernet -> STRICTLY probes saved LAN IP (2.5s) -> UDP LAN discovery (1.6s)
+    ///      -> 1.4s safety retry on LAN IP. ONLY falls back to Direct Cloud if ALL LAN checks fail!
     func connectAdaptive(showResultToast: Bool = true) async -> Bool {
         isSwitchingRoute = true
         defer { isSwitchingRoute = false }
 
         let lan = APIClient.normalize(lanServerURL)
-        let remote = APIClient.normalize(remoteServerURL)
 
         switch routePreference {
         case .forceLAN:
-            if await tryConnectEndpoint(lan, route: .lan, timeout: 2.8) { return true }
+            if await tryConnectLANEndpoint(lan, timeout: 2.8) { return true }
             if let found = await ServerDiscovery.discoverFirstLANServer(timeout: 1.8) {
                 lanServerURL = found.baseURL
-                if await tryConnectEndpoint(found.baseURL, route: .lan, timeout: 2.5, nameOverride: found.name) {
+                if await tryConnectLANEndpoint(found.baseURL, timeout: 2.5, nameOverride: found.name) {
                     return true
                 }
             }
-            if showResultToast { showToast("局域网连接失败，请确认处于同一 Wi-Fi 或切换外网线路") }
+            if showResultToast { showToast("局域网连接失败，请确认处于同一 Wi-Fi 或切换直连网盘") }
             return false
 
-        case .forceRemote:
-            guard !remote.isEmpty else {
-                if showResultToast { showToast("请先在连接设置中填写外网 FRP 地址") }
-                showServerConnect = true
-                return false
-            }
-            if await tryConnectEndpoint(remote, route: .remote, timeout: 10.0) { return true }
-            if showResultToast {
-                let detail = lastConnectError.isEmpty ? "请检查公网地址或电脑 frpc" : lastConnectError
-                showToast("外网 FRP 连接失败：\(detail)")
-            }
-            return false
+        case .forceDirectCloud:
+            return await enterDirectCloudMode(forceRescan: false, showResultToast: showResultToast)
 
         case .auto:
-            // Strictly cellular (not on Wi-Fi) -> go straight to Remote FRP with zero delay
-            if isStrictlyCellular && !remote.isEmpty {
-                if await tryConnectEndpoint(remote, route: .remote, timeout: 10.0) { return true }
+            // Strictly cellular (no Wi-Fi) -> instant Direct Cloud with zero LAN wait!
+            if isStrictlyCellular && hasReadyDirectCloud {
+                return await enterDirectCloudMode(forceRescan: false, showResultToast: showResultToast)
             }
 
             // On Wi-Fi / Ethernet: STRICTLY verify LAN first (NEVER race WAN!)
             if !lan.isEmpty {
-                if await tryConnectEndpoint(lan, route: .lan, timeout: 2.5) { return true }
+                if await tryConnectLANEndpoint(lan, timeout: 2.5) { return true }
             }
             if let found = await ServerDiscovery.discoverFirstLANServer(timeout: 1.6) {
                 lanServerURL = found.baseURL
-                if await tryConnectEndpoint(found.baseURL, route: .lan, timeout: 2.2, nameOverride: found.name) {
+                if await tryConnectLANEndpoint(found.baseURL, timeout: 2.2, nameOverride: found.name) {
                     return true
                 }
             }
-            // Safety retry on saved LAN IP (guards against brief iOS Wi-Fi wake-up drop before switching to WAN)
+            // Safety retry on saved LAN IP (guards against brief iOS Wi-Fi wake-up drop)
             if !lan.isEmpty && isOnWiFiOrEthernet {
-                if await tryConnectEndpoint(lan, route: .lan, timeout: 1.4) { return true }
+                if await tryConnectLANEndpoint(lan, timeout: 1.4) { return true }
             }
 
-            // All LAN checks failed -> seamlessly switch to Remote FRP if configured!
-            if !remote.isEmpty {
-                if await tryConnectEndpoint(remote, route: .remote, timeout: 10.0) { return true }
+            // All LAN checks failed -> seamlessly switch to Direct Cloud if configured!
+            if hasReadyDirectCloud {
+                return await enterDirectCloudMode(forceRescan: false, showResultToast: showResultToast)
             }
 
             if showResultToast {
-                let detail = lastConnectError.isEmpty ? "请检查局域网或外网 FRP 配置" : lastConnectError
-                showToast("连接失败：\(detail)")
+                if !directAccounts.isEmpty {
+                    showToast("未连接局域网，请先在「直连网盘」中添加播放文件夹")
+                } else {
+                    let detail = lastConnectError.isEmpty ? "请检查局域网服务端或添加外网直连网盘" : lastConnectError
+                    showToast("连接失败：\(detail)")
+                }
             }
             return false
         }
     }
 
-    private func tryConnectEndpoint(_ urlStr: String, route: ActiveRoute, timeout: TimeInterval, nameOverride: String = "") async -> Bool {
+    private func tryConnectLANEndpoint(_ urlStr: String, timeout: TimeInterval, nameOverride: String = "") async -> Bool {
         let norm = APIClient.normalize(urlStr)
         guard !norm.isEmpty else { return false }
         do {
             let info = try await api.probeServerInfo(baseURL: norm, timeout: timeout)
             lastConnectError = ""
+            let wasDirect = (activeRoute == .directCloud)
+            releaseDirectCloudMemory()
             api.baseURL = norm
             serverURL = norm
-            activeRoute = route
-            if route == .lan { lanServerURL = norm } else { remoteServerURL = norm }
+            lanServerURL = norm
+            activeRoute = .lan
             serverName = nameOverride.isEmpty ? info.name : nameOverride
             isConnected = true
             showServerConnect = false
-            await refreshVideos(resetFeed: feedVideos.isEmpty)
+            await refreshVideos(resetFeed: feedVideos.isEmpty || wasDirect)
             startPeriodicSync()
-            let tag = route == .lan ? "局域网原画" : "外网 FRP · \(remoteQuality.shortTitle)"
-            showToast("已连接 \(serverName)（\(tag)）")
+            showToast("已连接 \(serverName)（局域网原画）")
             return true
         } catch {
             lastConnectError = error.localizedDescription
@@ -587,21 +595,14 @@ final class AppStore: ObservableObject {
         let lan = APIClient.normalize(lanServerURL)
         if !lan.isEmpty, (try? await api.probeServerInfo(baseURL: lan, timeout: 2.0)) != nil {
             flushCurrentPlaybackProgress()
-            api.baseURL = lan
-            serverURL = lan
-            activeRoute = .lan
-            feedReloadToken = UUID()
+            let _ = await tryConnectLANEndpoint(lan, timeout: 2.0)
             showToast("检测到回家 Wi-Fi，已自动切回局域网原画")
             return
         }
         if let found = await ServerDiscovery.discoverFirstLANServer(timeout: 1.4),
            (try? await api.probeServerInfo(baseURL: found.baseURL, timeout: 2.0)) != nil {
             flushCurrentPlaybackProgress()
-            lanServerURL = found.baseURL
-            api.baseURL = found.baseURL
-            serverURL = found.baseURL
-            activeRoute = .lan
-            feedReloadToken = UUID()
+            let _ = await tryConnectLANEndpoint(found.baseURL, timeout: 2.0, nameOverride: found.name)
             showToast("检测到回家 Wi-Fi，已自动切回局域网原画")
         }
     }
@@ -618,25 +619,13 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func saveServerAddresses(lan: String, remote: String) async -> Bool {
+    func saveLANAddress(_ lan: String) async -> Bool {
         lanServerURL = APIClient.normalize(lan)
-        remoteServerURL = APIClient.normalize(remote)
         return await connectAdaptive(showResultToast: true)
     }
 
-    private static func looksLikeLAN(_ urlStr: String) -> Bool {
-        guard let host = URL(string: urlStr)?.host?.lowercased() else { return false }
-        if host == "localhost" || host == "127.0.0.1" || host.hasSuffix(".local") { return true }
-        if host.hasPrefix("192.168.") || host.hasPrefix("10.") { return true }
-        if host.hasPrefix("172.") {
-            let parts = host.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) { return true }
-        }
-        return false
-    }
-
     func bootstrap() async {
-        let hasAny = !lanServerURL.isEmpty || !remoteServerURL.isEmpty || !serverURL.isEmpty
+        let hasAny = !lanServerURL.isEmpty || !serverURL.isEmpty || hasReadyDirectCloud
         guard hasAny else {
             showServerConnect = true
             return
@@ -647,18 +636,333 @@ final class AppStore: ObservableObject {
         }
     }
 
+    // MARK: - Direct Cloud Mode (Zero LAN Overhead)
+
+    private func releaseDirectCloudMemory() {
+        dcStateLoaded = false
+        dcWatchedIDs.removeAll()
+        dcFavoriteIDs.removeAll()
+        dcProgressMap.removeAll()
+        dcCollectionProgress.removeAll()
+        dcHistoryItems.removeAll()
+        isDirectScanning = false
+        directScanStatus = ""
+        Task { await DirectCloudClient.shared.clearMemoryCache() }
+    }
+
+    private func ensureDirectLocalStateLoaded() {
+        guard !dcStateLoaded else { return }
+        dcStateLoaded = true
+        if let w = UserDefaults.standard.stringArray(forKey: "sp_dc_watched") {
+            dcWatchedIDs = Set(w)
+        }
+        if let f = UserDefaults.standard.stringArray(forKey: "sp_dc_favorites") {
+            dcFavoriteIDs = Set(f)
+        }
+        if let p = UserDefaults.standard.dictionary(forKey: "sp_dc_progress") as? [String: Double] {
+            dcProgressMap = p
+        }
+        if let cpData = UserDefaults.standard.data(forKey: "sp_dc_colProgress"),
+           let decoded = try? JSONDecoder().decode([String: CollectionProgressEntry].self, from: cpData) {
+            dcCollectionProgress = decoded
+        }
+        if let hData = UserDefaults.standard.data(forKey: "sp_dc_history"),
+           let decoded = try? JSONDecoder().decode([HistoryEntry].self, from: hData) {
+            dcHistoryItems = decoded
+        }
+    }
+
+    private func persistDirectAccounts() {
+        if let data = try? JSONEncoder().encode(directAccounts) {
+            UserDefaults.standard.set(data, forKey: "sp_dc_accounts")
+        }
+    }
+
+    private func persistDirectFolders() {
+        if let data = try? JSONEncoder().encode(directFolders) {
+            UserDefaults.standard.set(data, forKey: "sp_dc_folders")
+        }
+    }
+
+    private func persistDirectLocalState() {
+        UserDefaults.standard.set(Array(dcWatchedIDs), forKey: "sp_dc_watched")
+        UserDefaults.standard.set(Array(dcFavoriteIDs), forKey: "sp_dc_favorites")
+        UserDefaults.standard.set(dcProgressMap, forKey: "sp_dc_progress")
+        if let cpData = try? JSONEncoder().encode(dcCollectionProgress) {
+            UserDefaults.standard.set(cpData, forKey: "sp_dc_colProgress")
+        }
+        if let hData = try? JSONEncoder().encode(dcHistoryItems) {
+            UserDefaults.standard.set(hData, forKey: "sp_dc_history")
+        }
+    }
+
+    func saveDirectAccount(_ account: DirectCloudAccount) {
+        if let idx = directAccounts.firstIndex(where: { $0.id == account.id }) {
+            directAccounts[idx] = account
+        } else {
+            directAccounts.append(account)
+        }
+        persistDirectAccounts()
+    }
+
+    func removeDirectAccount(id: String) {
+        let removedFolderIds = directFolders.filter { $0.accountId == id }.map(\.id)
+        directAccounts.removeAll { $0.id == id }
+        directFolders.removeAll { $0.accountId == id }
+        persistDirectAccounts()
+        persistDirectFolders()
+        Task {
+            for fid in removedFolderIds {
+                await DirectCloudClient.shared.clearDiskCache(for: fid)
+            }
+        }
+        if activeRoute == .directCloud {
+            Task { _ = await enterDirectCloudMode(forceRescan: false, showResultToast: false) }
+        }
+    }
+
+    func addDirectFolder(accountId: String, name: String, folderIdOrPath: String) {
+        if directFolders.contains(where: { $0.accountId == accountId && $0.folderIdOrPath == folderIdOrPath }) {
+            showToast("该文件夹已在播放列表中")
+            return
+        }
+        let folder = DirectCloudFolder(accountId: accountId, name: name, folderIdOrPath: folderIdOrPath, enabled: true)
+        directFolders.append(folder)
+        persistDirectFolders()
+        showToast("已添加直连文件夹：\(name)")
+    }
+
+    func toggleDirectFolder(id: String) {
+        guard let idx = directFolders.firstIndex(where: { $0.id == id }) else { return }
+        directFolders[idx].enabled.toggle()
+        persistDirectFolders()
+        if activeRoute == .directCloud {
+            Task { _ = await enterDirectCloudMode(forceRescan: false, showResultToast: false) }
+        }
+    }
+
+    func removeDirectFolder(id: String) {
+        directFolders.removeAll { $0.id == id }
+        persistDirectFolders()
+        Task { await DirectCloudClient.shared.clearDiskCache(for: id) }
+        if activeRoute == .directCloud {
+            Task { _ = await enterDirectCloudMode(forceRescan: false, showResultToast: false) }
+        }
+    }
+
+    func importDirectAccountsFromLANPC() async -> (ok: Bool, message: String) {
+        guard activeRoute == .lan, !lanServerURL.isEmpty else {
+            return (false, "请先在局域网内连接电脑端 TikTokLAN")
+        }
+        do {
+            let resp = try await api.exportDirectAccounts()
+            guard resp.ok, let incoming = resp.accounts, !incoming.isEmpty else {
+                return (false, resp.error ?? "电脑端 rclone.conf 未检测到可导入的 Google Drive 或 WebDAV")
+            }
+            var added = 0
+            var updated = 0
+            for dto in incoming {
+                guard let kind = DirectCloudKind(rawValue: dto.kind) else { continue }
+                let candidate = DirectCloudAccount(
+                    name: dto.name,
+                    kind: kind,
+                    clientId: dto.clientId ?? "",
+                    clientSecret: dto.clientSecret ?? "",
+                    refreshToken: dto.refreshToken ?? "",
+                    rootFolderId: dto.rootFolderId ?? "",
+                    teamDrive: dto.teamDrive ?? "",
+                    webdavURL: dto.webdavURL ?? "",
+                    username: dto.username ?? "",
+                    password: dto.password ?? ""
+                )
+                if let idx = directAccounts.firstIndex(where: {
+                    $0.kind == candidate.kind && $0.name.caseInsensitiveCompare(candidate.name) == .orderedSame
+                }) {
+                    var merged = candidate
+                    merged.id = directAccounts[idx].id
+                    directAccounts[idx] = merged
+                    updated += 1
+                } else {
+                    directAccounts.append(candidate)
+                    added += 1
+                }
+            }
+            persistDirectAccounts()
+            if added > 0 || updated > 0 {
+                let msg = "导入成功：新增 \(added) 个，更新 \(updated) 个网盘账号"
+                showToast(msg)
+                return (true, msg)
+            }
+            return (false, "未找到可识别的网盘凭证")
+        } catch {
+            return (false, "导入失败：请确认电脑端已升级至新版且处于同一局域网")
+        }
+    }
+
+    func enterDirectCloudMode(forceRescan: Bool, showResultToast: Bool = true) async -> Bool {
+        let enabledFolders = directFolders.filter { f in
+            f.enabled && directAccounts.contains(where: { $0.id == f.accountId })
+        }
+        guard !enabledFolders.isEmpty else {
+            if showResultToast {
+                showToast(directAccounts.isEmpty ? "请先添加直连网盘账号" : "请先为直连网盘选择要播放的文件夹")
+            }
+            showDirectCloudSetup = true
+            return false
+        }
+
+        syncTimer?.invalidate()
+        syncTimer = nil
+        ensureDirectLocalStateLoaded()
+
+        activeRoute = .directCloud
+        serverName = "外网直连网盘"
+        hasFFmpeg = false
+        hasRclone = false
+        isConnected = true
+        showServerConnect = false
+        cloudReady = true
+        isLoading = true
+        isDirectScanning = true
+        defer {
+            isLoading = false
+            isDirectScanning = false
+            directScanStatus = ""
+            cloudScanning = false
+        }
+
+        let accMap = Dictionary(uniqueKeysWithValues: directAccounts.map { ($0.id, $0) })
+        let folderIds = enabledFolders.map(\.id)
+
+        var collected: [VideoItem] = []
+        var foldersToScan: [DirectCloudFolder] = []
+
+        if forceRescan {
+            foldersToScan = enabledFolders
+        } else {
+            let cached = await DirectCloudClient.shared.loadCachedVideos(for: folderIds)
+            collected = cached.videos
+            let missingSet = Set(cached.missingFolderIds)
+            foldersToScan = enabledFolders.filter { missingSet.contains($0.id) }
+        }
+
+        // Instant 0ms display of cached videos before scanning any newly-added uncached folders!
+        if !collected.isEmpty && !foldersToScan.isEmpty {
+            applyDirectCloudVideos(collected, resetFeed: true)
+        }
+
+        var firstError: String? = nil
+        for folder in foldersToScan {
+            guard let acc = accMap[folder.accountId] else { continue }
+            directScanStatus = "正在连接 \(acc.name) / \(folder.name)..."
+            cloudScanning = true
+            do {
+                let scanned = try await DirectCloudClient.shared.scanFolder(
+                    account: acc,
+                    folder: folder,
+                    maxVideos: 2000
+                ) { [weak self] msg in
+                    Task { @MainActor [weak self] in
+                        self?.directScanStatus = msg
+                    }
+                }
+                collected.append(contentsOf: scanned)
+            } catch {
+                if firstError == nil { firstError = error.localizedDescription }
+            }
+        }
+
+        applyDirectCloudVideos(collected, resetFeed: true)
+
+        if showResultToast {
+            if let err = firstError, collected.isEmpty {
+                showToast("直连扫描失败：\(err)")
+            } else {
+                let cacheTag = foldersToScan.isEmpty ? "（缓存秒开）" : ""
+                showToast("外网直连就绪：共 \(allVideos.count) 个视频\(cacheTag)")
+            }
+        }
+        return true
+    }
+
+    private func applyDirectCloudVideos(_ rawVideos: [VideoItem], resetFeed: Bool) {
+        ensureDirectLocalStateLoaded()
+        var hydrated = rawVideos
+        var colAllWatched: [String: Bool] = [:]
+
+        for i in hydrated.indices {
+            let id = hydrated[i].id
+            let w = dcWatchedIDs.contains(id)
+            hydrated[i].watched = w
+            hydrated[i].favorite = dcFavoriteIDs.contains(id)
+            if let p = dcProgressMap[id] {
+                hydrated[i].progress = p
+            }
+            if hydrated[i].isCollection {
+                let cid = hydrated[i].safeCollectionId
+                let prev = colAllWatched[cid] ?? true
+                colAllWatched[cid] = prev && w
+            }
+        }
+        for i in hydrated.indices where hydrated[i].isCollection {
+            hydrated[i].collectionWatched = colAllWatched[hydrated[i].safeCollectionId] ?? false
+        }
+
+        allVideos = hydrated
+        collectionProgress = dcCollectionProgress
+        historyItems = dcHistoryItems
+        cloudReady = true
+        recomputeCleanableCache()
+        rebuildFeed(resetIndex: resetFeed)
+    }
+
     // MARK: - Playback History
 
     func recordCurrentVideoHistory() {
         guard isConnected, let v = currentVideo else { return }
         let pos = max(currentTime, resumePosition(for: v))
         let dur = duration > 0 ? duration : v.duration
+        if activeRoute == .directCloud {
+            ensureDirectLocalStateLoaded()
+            let key = v.isCollection ? "col:\(v.safeCollectionId)" : "vid:\(v.id)"
+            let entry = HistoryEntry(
+                key: key,
+                isCollection: v.isCollection,
+                videoId: v.id,
+                videoName: v.name,
+                collectionId: v.safeCollectionId,
+                collectionName: v.safeCollectionName,
+                collectionType: v.collectionType ?? "",
+                seasonLabel: v.safeSeasonLabel,
+                episodeIndex: v.episodeIndex ?? 1,
+                collectionCount: v.collectionCount ?? 1,
+                sourceType: "directCloud",
+                folder: v.folder,
+                position: pos,
+                duration: dur,
+                playedAt: Int64(Date().timeIntervalSince1970),
+                explicitlyDeleted: false,
+                status: "available",
+                thumbUrl: ""
+            )
+            dcHistoryItems.removeAll { $0.key == key }
+            dcHistoryItems.insert(entry, at: 0)
+            if dcHistoryItems.count > 80 { dcHistoryItems = Array(dcHistoryItems.prefix(80)) }
+            historyItems = dcHistoryItems
+            persistDirectLocalState()
+            return
+        }
         Task {
             try? await api.recordHistory(id: v.id, position: pos, duration: dur)
         }
     }
 
     func refreshHistory() async {
+        if activeRoute == .directCloud {
+            ensureDirectLocalStateLoaded()
+            historyItems = dcHistoryItems
+            return
+        }
         guard isConnected, !serverURL.isEmpty else { return }
         isLoadingHistory = true
         defer { isLoadingHistory = false }
@@ -671,6 +975,18 @@ final class AppStore: ObservableObject {
     }
 
     func clearHistory(key: String? = nil) async {
+        if activeRoute == .directCloud {
+            ensureDirectLocalStateLoaded()
+            if let key {
+                dcHistoryItems.removeAll { $0.key == key }
+            } else {
+                dcHistoryItems = []
+                showToast("已清空直连播放历史")
+            }
+            historyItems = dcHistoryItems
+            persistDirectLocalState()
+            return
+        }
         do {
             try await api.clearHistory(key: key)
             if let key {
@@ -736,13 +1052,12 @@ final class AppStore: ObservableObject {
     }
 
     private func syncSilently() async {
-        guard isConnected, !serverURL.isEmpty else { return }
+        guard activeRoute == .lan, isConnected, !serverURL.isEmpty else { return }
         // Avoid background polling churn while user is actively interacting with the Settings sheet
         if showControlSheet { return }
         do {
             // Ultra-lightweight 200-byte change check via /api/info!
-            // Avoids re-downloading 10+ MB video lists every few seconds (critical over FRP remote!).
-            let info = try await api.probeServerInfo(baseURL: serverURL, timeout: activeRoute == .remote ? 8.0 : 3.0)
+            let info = try await api.probeServerInfo(baseURL: serverURL, timeout: 3.0)
             let newScan = info.cloudScanning ?? false
             let newReady = info.cloudReady ?? !newScan
             if cloudScanning != newScan { cloudScanning = newScan }
@@ -961,8 +1276,15 @@ final class AppStore: ObservableObject {
                     }
                 }
                 lastProgressUploadAt = Date()
-                Task {
-                    try? await api.saveProgress(id: video.id, position: position, duration: dur, watchSeconds: watchedSec, clear: false)
+                if activeRoute == .directCloud {
+                    ensureDirectLocalStateLoaded()
+                    dcProgressMap.removeValue(forKey: video.id)
+                    dcCollectionProgress = collectionProgress
+                    persistDirectLocalState()
+                } else {
+                    Task {
+                        try? await api.saveProgress(id: video.id, position: position, duration: dur, watchSeconds: watchedSec, clear: false)
+                    }
                 }
             }
             return
@@ -989,8 +1311,21 @@ final class AppStore: ObservableObject {
                 )
             }
         }
-        Task {
-            try? await api.saveProgress(id: video.id, position: rounded, duration: dur, watchSeconds: watchedSec, clear: false)
+        if activeRoute == .directCloud {
+            ensureDirectLocalStateLoaded()
+            dcProgressMap[video.id] = rounded
+            if video.isCollection {
+                dcCollectionProgress[video.safeCollectionId] = CollectionProgressEntry(
+                    videoId: video.id,
+                    position: rounded,
+                    updatedAt: Int64(Date().timeIntervalSince1970)
+                )
+            }
+            persistDirectLocalState()
+        } else {
+            Task {
+                try? await api.saveProgress(id: video.id, position: rounded, duration: dur, watchSeconds: watchedSec, clear: false)
+            }
         }
     }
 
@@ -1030,8 +1365,9 @@ final class AppStore: ObservableObject {
     }
 
     func prefetchNextCloudVideo() {
+        guard activeRoute == .lan else { return }
         let nextIdx = currentIndex + 1
-        if feedVideos.indices.contains(nextIdx), feedVideos[nextIdx].isCloud {
+        if feedVideos.indices.contains(nextIdx), feedVideos[nextIdx].isCloud, !feedVideos[nextIdx].isDirectCloud {
             api.prefetchCloudVideo(id: feedVideos[nextIdx].id)
         }
     }
@@ -1104,8 +1440,20 @@ final class AppStore: ObservableObject {
         }
 
         recomputeCleanableCache()
-        Task {
-            _ = try? await api.markWatched(id: id, watched: watched, applyCollection: applyCollection)
+        if activeRoute == .directCloud {
+            ensureDirectLocalStateLoaded()
+            if applyCollection && !itemColId.isEmpty {
+                for v in allVideos where v.safeCollectionId == itemColId {
+                    if watched { dcWatchedIDs.insert(v.id) } else { dcWatchedIDs.remove(v.id) }
+                }
+            } else {
+                if watched { dcWatchedIDs.insert(id) } else { dcWatchedIDs.remove(id) }
+            }
+            persistDirectLocalState()
+        } else {
+            Task {
+                _ = try? await api.markWatched(id: id, watched: watched, applyCollection: applyCollection)
+            }
         }
     }
 
@@ -1148,8 +1496,21 @@ final class AppStore: ObservableObject {
         }
 
         recomputeCleanableCache()
-        Task {
-            _ = try? await api.markFavorite(id: v.id, favorite: target)
+        if activeRoute == .directCloud {
+            ensureDirectLocalStateLoaded()
+            if v.isCollection {
+                let cid = v.safeCollectionId
+                for item in allVideos where item.safeCollectionId == cid {
+                    if target { dcFavoriteIDs.insert(item.id) } else { dcFavoriteIDs.remove(item.id) }
+                }
+            } else {
+                if target { dcFavoriteIDs.insert(v.id) } else { dcFavoriteIDs.remove(v.id) }
+            }
+            persistDirectLocalState()
+        } else {
+            Task {
+                _ = try? await api.markFavorite(id: v.id, favorite: target)
+            }
         }
     }
 
@@ -1199,6 +1560,54 @@ final class AppStore: ObservableObject {
 
     func deleteCurrentVideo() async {
         guard let v = currentVideo else { return }
+        if activeRoute == .directCloud {
+            let targets: [VideoItem] = v.isCollection
+                ? allVideos.filter { $0.safeCollectionId == v.safeCollectionId }
+                : [v]
+            var deletedSet = Set<String>()
+            for item in targets {
+                guard let accId = item.directAccountId,
+                      let acc = directAccounts.first(where: { $0.id == accId }) else { continue }
+                do {
+                    try await DirectCloudClient.shared.deleteVideo(account: acc, video: item)
+                    await DirectCloudClient.shared.removeCachedVideo(id: item.id)
+                    deletedSet.insert(item.id)
+                } catch {
+                    showToast("网盘删除失败：\(error.localizedDescription)")
+                }
+            }
+            guard !deletedSet.isEmpty else { return }
+            ensureDirectLocalStateLoaded()
+            allVideos.removeAll { deletedSet.contains($0.id) }
+            feedVideos.removeAll { deletedSet.contains($0.id) }
+            for did in deletedSet {
+                dcWatchedIDs.remove(did)
+                dcFavoriteIDs.remove(did)
+                dcProgressMap.removeValue(forKey: did)
+                subtitleDelays.removeValue(forKey: did)
+                liveProgressCache.removeValue(forKey: did)
+            }
+            if v.isCollection {
+                dcCollectionProgress.removeValue(forKey: v.safeCollectionId)
+                collectionProgress.removeValue(forKey: v.safeCollectionId)
+                subtitleDelays.removeValue(forKey: "col:\(v.safeCollectionId)")
+            }
+            persistDirectLocalState()
+            UserDefaults.standard.set(subtitleDelays, forKey: "sp_subDelays")
+            recomputeCleanableCache()
+            if currentIndex >= feedVideos.count {
+                currentIndex = max(0, feedVideos.count - 1)
+            }
+            resetActiveViewTracking()
+            prepareSubtitlesForCurrentVideo()
+            feedReloadToken = UUID()
+            showControlSheet = false
+            showCollectionSheet = false
+            Haptics.success()
+            showToast(v.isCollection ? "已从网盘删除整个合集（\(deletedSet.count) 集）" : "已从网盘删除该文件")
+            return
+        }
+
         do {
             let res = try await api.deleteOne(id: v.id)
             if !res.ok {
@@ -1246,6 +1655,37 @@ final class AppStore: ObservableObject {
     }
 
     func deleteAllWatched() async {
+        if activeRoute == .directCloud {
+            let targets = cleanableWatchedVideos
+            guard !targets.isEmpty else { return }
+            var deletedIds = Set<String>()
+            var freedBytes: Int64 = 0
+            for item in targets {
+                guard let accId = item.directAccountId,
+                      let acc = directAccounts.first(where: { $0.id == accId }) else { continue }
+                if (try? await DirectCloudClient.shared.deleteVideo(account: acc, video: item)) != nil {
+                    await DirectCloudClient.shared.removeCachedVideo(id: item.id)
+                    deletedIds.insert(item.id)
+                    freedBytes += item.size
+                }
+            }
+            ensureDirectLocalStateLoaded()
+            allVideos.removeAll { deletedIds.contains($0.id) }
+            for did in deletedIds {
+                dcWatchedIDs.remove(did)
+                dcProgressMap.removeValue(forKey: did)
+                subtitleDelays.removeValue(forKey: did)
+            }
+            persistDirectLocalState()
+            UserDefaults.standard.set(subtitleDelays, forKey: "sp_subDelays")
+            recomputeCleanableCache()
+            rebuildFeed(resetIndex: true)
+            Haptics.success()
+            let mb = Double(freedBytes) / 1_048_576.0
+            showToast(String(format: "已从网盘清理 %d 个已看视频 (%.1f MB)", deletedIds.count, mb))
+            return
+        }
+
         do {
             let res = try await api.deleteWatched()
             let cnt = res.deletedCount ?? 0
@@ -1268,6 +1708,10 @@ final class AppStore: ObservableObject {
     }
 
     func rescanServer(includeCloud: Bool) async {
+        if activeRoute == .directCloud {
+            _ = await enterDirectCloudMode(forceRescan: true, showResultToast: true)
+            return
+        }
         showToast(includeCloud ? "正在扫描本地与网盘..." : "正在扫描本地目录...")
         do {
             let resp = try await api.rescan(includeCloud: includeCloud)
