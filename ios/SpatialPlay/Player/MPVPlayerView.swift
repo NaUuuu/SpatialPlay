@@ -7,7 +7,7 @@ import Libmpv
 #endif
 
 /// Official MPVKit workaround: prevents MoltenVK from collapsing drawableSize to 1x1 during presentation
-/// and ensures EDR property mutations happen safely on the main thread.
+/// and ensures EDR property mutations happen safely on the main thread without deadlocking.
 final class SafeMetalLayer: CAMetalLayer {
     override var drawableSize: CGSize {
         get { super.drawableSize }
@@ -24,8 +24,8 @@ final class SafeMetalLayer: CAMetalLayer {
             if Thread.isMainThread {
                 super.wantsExtendedDynamicRangeContent = newValue
             } else {
-                DispatchQueue.main.sync {
-                    super.wantsExtendedDynamicRangeContent = newValue
+                DispatchQueue.main.async { [weak self] in
+                    self?.wantsExtendedDynamicRangeContent = newValue
                 }
             }
         }
@@ -91,9 +91,13 @@ final class MPVMetalSurfaceView: UIView {
 }
 
 #if canImport(Libmpv) && !targetEnvironment(simulator)
-/// Non-MainActor libmpv wrapper so C wakeup callbacks and deinit never violate UIView @MainActor isolation.
+/// Non-MainActor libmpv wrapper using a single app-wide serial engine queue so old
+/// `mpv_terminate_destroy` (MoltenVK swapchain + VideoToolbox session teardown) ALWAYS finishes
+/// strictly BEFORE the next video's `mpv_create` + `mpv_initialize` runs!
 private final class MPVCore: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.tiktoklan.mpv.core", qos: .userInteractive)
+    /// Global serial queue guaranteeing zero concurrent MoltenVK/VideoToolbox create/destroy races.
+    private static let sharedQueue = DispatchQueue(label: "com.tiktoklan.mpv.engine", qos: .userInteractive)
+
     private var mpv: OpaquePointer?
     private var destroyed: Bool = false
     private var active: Bool = false
@@ -102,9 +106,11 @@ private final class MPVCore: @unchecked Sendable {
     private var currentMuted: Bool = true
     private var currentRate: Double = 1.0
     private var currentWID: Int64 = 0
+    private var currentForceSoftwareDecode: Bool = false
     private var cachedPosition: Double = 0
     private var cachedDuration: Double = 0
     private var isPausedState: Bool = false
+    private var isBackgroundedState: Bool = false
     private var isBufferingState: Bool = false
     private var bufferPercent: Int = 0
     private var cacheSpeedBps: Int64 = 0
@@ -113,7 +119,12 @@ private final class MPVCore: @unchecked Sendable {
     private var lastBufEmitMonotonic: CFTimeInterval = 0
     private var lastEmittedBufferingFlag: Bool = false
 
-    // Subtitle state preserved across orientation reinit
+    // Frozen-frame / black-screen watchdog state (detects audio playing while VO outputs 0 frames)
+    private var stallWatchStartTimePos: Double = -1
+    private var stallWatchStartMonotonic: CFTimeInterval = 0
+    private var hasTriggeredStallRecovery: Bool = false
+
+    // Subtitle & HTTP header state preserved across orientation/recovery reinit
     private var externalSubtitles: [(url: String, label: String)] = []
     private var currentHTTPHeaders: [String] = []
     private var currentSubStyle: SubtitleStyleSettings = .default
@@ -124,54 +135,75 @@ private final class MPVCore: @unchecked Sendable {
     var onPauseChanged: ((Bool) -> Void)?
     var onBufferingUpdate: ((Bool, Int, Int64, Double) -> Void)?
     var onSubtitleTracksUpdated: (([SubtitleTrackInfo]) -> Void)?
+    var onVideoOutputStalled: ((Double) -> Void)?
 
     deinit {
         if let handle = mpv {
-            mpv_set_wakeup_callback(handle, nil, nil)
-            mpv_terminate_destroy(handle)
             mpv = nil
+            destroyed = true
+            mpv_set_wakeup_callback(handle, nil, nil)
+            MPVCore.sharedQueue.async {
+                mpv_terminate_destroy(handle)
+            }
         }
     }
 
     func load(
         urlString: String,
         metalLayerBitPattern: Int64,
+        keepingPreviousSurfaceAlive oldSurface: MPVMetalSurfaceView?,
         active: Bool,
+        startPaused: Bool = false,
         muted: Bool,
         fillMode: VideoFillMode,
         externalSubs: [(url: String, label: String)],
         subStyle: SubtitleStyleSettings,
         subDelay: Double,
         startPosition: Double = 0,
-        httpHeaders: [String] = []
+        httpHeaders: [String] = [],
+        forceSoftwareDecode: Bool = false
     ) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
+            defer {
+                if let surf = oldSurface {
+                    DispatchQueue.main.async { _ = surf }
+                }
+            }
             guard let self else { return }
+
+            // Always tear down any existing handle cleanly before attaching to a brand-new SafeMetalLayer!
+            // Reusing a MoltenVK VkSurfaceKHR / old mpv handle across different videos causes occasional
+            // swapchain wedge or frozen previous-video frames on iOS.
+            self.destroyHandleLocked()
+
             self.active = active
             self.currentFillMode = fillMode
             self.currentURLString = urlString
             self.currentMuted = muted
             self.currentWID = metalLayerBitPattern
+            self.currentForceSoftwareDecode = forceSoftwareDecode
             self.externalSubtitles = externalSubs
             self.currentHTTPHeaders = httpHeaders
             self.currentSubStyle = subStyle
             self.currentSubDelay = subDelay
             self.desiredSid = nil
+            self.isBackgroundedState = false
+            self.stallWatchStartTimePos = -1
+            self.stallWatchStartMonotonic = 0
+            self.hasTriggeredStallRecovery = forceSoftwareDecode // Already recovering if forced SW decode
 
-            if self.mpv == nil || self.destroyed {
-                self.initHandle(wid: metalLayerBitPattern)
-            }
+            self.initHandleLocked(wid: metalLayerBitPattern, forceSoftwareDecode: forceSoftwareDecode)
             guard let handle = self.mpv, !self.destroyed else { return }
 
             mpv_set_property_string(handle, "http-header-fields", httpHeaders.joined(separator: ","))
 
-            // Strict Single-Audio-Owner guard: inactive/preloaded slots MUST be both muted AND paused!
+            // Strict Single-Audio-Owner guard: inactive slots MUST be both muted AND paused!
             var muteFlag: Int32 = (!active || muted) ? 1 : 0
             mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
 
-            var pauseFlag: Int32 = active ? 0 : 1
+            var pauseFlag: Int32 = (active && !startPaused) ? 0 : 1
             mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
-            self.isPausedState = !active
+            self.isPausedState = (pauseFlag != 0)
 
             var panscan: Double = (fillMode == .fill) ? 1.0 : 0.0
             mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
@@ -185,7 +217,8 @@ private final class MPVCore: @unchecked Sendable {
             self.isBufferingState = active
             self.bufferPercent = 0
             self.bufferedDurationSec = 0
-            self.emitBufferingUpdate()
+            self.emitBufferingUpdate(force: true)
+
             if startPosition >= 1.0 {
                 let startOpt = String(format: "start=%.2f", startPosition)
                 self.sendCommand(handle, ["loadfile", urlString, "replace", "-1", startOpt])
@@ -195,23 +228,33 @@ private final class MPVCore: @unchecked Sendable {
         }
     }
 
-    func stop() {
-        queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.destroyed else { return }
+    func teardown(keepingAlive surfaceToKeepAlive: MPVMetalSurfaceView? = nil) {
+        MPVCore.sharedQueue.async { [weak self] in
+            defer {
+                if let surf = surfaceToKeepAlive {
+                    DispatchQueue.main.async { _ = surf }
+                }
+            }
+            guard let self else { return }
             self.active = false
             self.currentURLString = nil
             self.externalSubtitles = []
-            var muteFlag: Int32 = 1
-            mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
-            var pauseFlag: Int32 = 1
-            mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
             self.isPausedState = true
-            self.sendCommand(handle, ["stop"])
+            self.destroyHandleLocked()
+        }
+    }
+
+    private func destroyHandleLocked() {
+        if let oldHandle = self.mpv {
+            self.destroyed = true
+            self.mpv = nil
+            mpv_set_wakeup_callback(oldHandle, nil, nil)
+            mpv_terminate_destroy(oldHandle)
         }
     }
 
     func setActive(_ isActive: Bool, muted: Bool, rate: Double, subStyle: SubtitleStyleSettings, subDelay: Double) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.active = isActive
             self.currentMuted = muted
@@ -223,9 +266,9 @@ private final class MPVCore: @unchecked Sendable {
             var muteFlag: Int32 = (!isActive || muted) ? 1 : 0
             mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
 
-            var pauseFlag: Int32 = isActive ? 0 : 1
+            var pauseFlag: Int32 = (isActive && !self.isBackgroundedState) ? 0 : 1
             mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
-            self.isPausedState = !isActive
+            self.isPausedState = (pauseFlag != 0)
 
             if isActive {
                 var spd = rate
@@ -238,32 +281,30 @@ private final class MPVCore: @unchecked Sendable {
         }
     }
 
-    func togglePlayPause() -> Bool {
-        var nowPaused = false
-        queue.sync {
-            guard let handle = self.mpv, !self.destroyed else { return }
-            var paused: Int32 = 0
-            mpv_get_property(handle, "pause", MPV_FORMAT_FLAG, &paused)
-            var next: Int32 = paused == 0 ? 1 : 0
-            mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &next)
-            nowPaused = (next != 0)
-            self.isPausedState = nowPaused
+    func setPaused(_ paused: Bool) {
+        MPVCore.sharedQueue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            var flag: Int32 = paused ? 1 : 0
+            mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+            self.isPausedState = paused
+            if !paused {
+                self.stallWatchStartTimePos = -1
+                self.stallWatchStartMonotonic = 0
+            }
         }
-        return nowPaused
     }
 
     func setMuted(_ muted: Bool) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.currentMuted = muted
-            // Never unmute an inactive background cell!
             var flag: Int32 = (!self.active || muted) ? 1 : 0
             mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
         }
     }
 
     func setPlaybackRate(_ rate: Double) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.currentRate = rate
             var spd = rate
@@ -272,7 +313,7 @@ private final class MPVCore: @unchecked Sendable {
     }
 
     func setFillMode(_ mode: VideoFillMode) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.currentFillMode = mode
             var panscan: Double = (mode == .fill) ? 1.0 : 0.0
@@ -282,24 +323,28 @@ private final class MPVCore: @unchecked Sendable {
 
     func seek(to seconds: Double, exact: Bool) {
         let clamped = max(0, seconds)
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.isBufferingState = true
-            self.emitBufferingUpdate()
+            self.stallWatchStartTimePos = -1
+            self.stallWatchStartMonotonic = 0
+            self.emitBufferingUpdate(force: true)
             let mode = exact ? "absolute+exact" : "absolute+keyframes"
             self.sendCommand(handle, ["seek", String(format: "%.3f", clamped), mode])
         }
     }
 
     func seekRelative(_ delta: Double) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.stallWatchStartTimePos = -1
+            self.stallWatchStartMonotonic = 0
             self.sendCommand(handle, ["seek", String(format: "%.3f", delta), "relative+exact"])
         }
     }
 
     func selectSubtitle(sid: Int) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.desiredSid = sid
             if sid <= 0 {
@@ -312,7 +357,7 @@ private final class MPVCore: @unchecked Sendable {
     }
 
     func applySubtitleStyle(_ style: SubtitleStyleSettings) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.currentSubStyle = style
             self.applySubStyleLocked(handle, style: style)
@@ -320,11 +365,109 @@ private final class MPVCore: @unchecked Sendable {
     }
 
     func setSubtitleDelay(_ delay: Double) {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             self.currentSubDelay = delay
             var d = delay
             mpv_set_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &d)
+        }
+    }
+
+    /// Prevents MoltenVK from issuing Metal GPU commands while app is inactive/backgrounded
+    /// (which otherwise causes iOS `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`
+    /// and permanently wedges the Vulkan video output!).
+    func setBackgrounded(_ bg: Bool, restorePaused: Bool = false) {
+        MPVCore.sharedQueue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.destroyed else { return }
+            self.isBackgroundedState = bg
+            if bg {
+                var p: Int32 = 1
+                mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &p)
+                mpv_set_property_string(handle, "vid", "no")
+            } else {
+                mpv_set_property_string(handle, "vid", "auto")
+                var p: Int32 = (!self.active || restorePaused) ? 1 : 0
+                mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &p)
+                self.isPausedState = (p != 0)
+                self.stallWatchStartTimePos = -1
+                self.stallWatchStartMonotonic = 0
+            }
+        }
+    }
+
+    /// Reinitializes libmpv cleanly onto a brand-new SafeMetalLayer while preserving exact playback position,
+    /// pause state, mute state, fill mode, subtitles, and HTTP headers.
+    /// Used for portrait <-> landscape rotation, foreground return, and frozen-frame self-healing!
+    func rebuildVO(
+        newWID: Int64,
+        keepingOldSurfaceAlive oldSurface: MPVMetalSurfaceView?,
+        overrideStartPos: Double? = nil,
+        forceSoftwareDecode: Bool? = nil,
+        preservePaused: Bool? = nil
+    ) {
+        MPVCore.sharedQueue.async { [weak self] in
+            defer {
+                if let surf = oldSurface {
+                    DispatchQueue.main.async { _ = surf }
+                }
+            }
+            guard let self, let urlStr = self.currentURLString else { return }
+
+            var pos: Double = overrideStartPos ?? self.cachedPosition
+            var pausedFlag: Int32 = (preservePaused ?? self.isPausedState) ? 1 : 0
+            if let oldHandle = self.mpv, !self.destroyed {
+                if overrideStartPos == nil {
+                    var livePos: Double = self.cachedPosition
+                    if mpv_get_property(oldHandle, "time-pos", MPV_FORMAT_DOUBLE, &livePos) >= 0,
+                       livePos.isFinite, livePos >= 0 {
+                        pos = livePos
+                    }
+                }
+                if preservePaused == nil {
+                    mpv_get_property(oldHandle, "pause", MPV_FORMAT_FLAG, &pausedFlag)
+                }
+            }
+
+            self.destroyHandleLocked()
+
+            let useSW = forceSoftwareDecode ?? self.currentForceSoftwareDecode
+            self.currentForceSoftwareDecode = useSW
+            self.currentWID = newWID
+            self.isBackgroundedState = false
+            self.stallWatchStartTimePos = -1
+            self.stallWatchStartMonotonic = 0
+            if forceSoftwareDecode == true {
+                self.hasTriggeredStallRecovery = true
+            }
+
+            self.initHandleLocked(wid: newWID, forceSoftwareDecode: useSW)
+            guard let newHandle = self.mpv, !self.destroyed else { return }
+
+            var muteFlag: Int32 = (!self.active || self.currentMuted) ? 1 : 0
+            mpv_set_property(newHandle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+
+            var panscan: Double = (self.currentFillMode == .fill) ? 1.0 : 0.0
+            mpv_set_property(newHandle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
+
+            var spd = self.currentRate
+            mpv_set_property(newHandle, "speed", MPV_FORMAT_DOUBLE, &spd)
+
+            self.applySubStyleLocked(newHandle, style: self.currentSubStyle)
+            var d = self.currentSubDelay
+            mpv_set_property(newHandle, "sub-delay", MPV_FORMAT_DOUBLE, &d)
+
+            var shouldPause: Int32 = (!self.active || pausedFlag != 0) ? 1 : 0
+            mpv_set_property(newHandle, "pause", MPV_FORMAT_FLAG, &shouldPause)
+            self.isPausedState = (shouldPause != 0)
+
+            mpv_set_property_string(newHandle, "http-header-fields", self.currentHTTPHeaders.joined(separator: ","))
+
+            if pos >= 0.5 {
+                let startOpt = String(format: "start=%.3f", pos)
+                self.sendCommand(newHandle, ["loadfile", urlStr, "replace", "-1", startOpt])
+            } else {
+                self.sendCommand(newHandle, ["loadfile", urlStr, "replace"])
+            }
         }
     }
 
@@ -363,13 +506,11 @@ private final class MPVCore: @unchecked Sendable {
             mpv_set_property(handle, "sub-shadow-offset", MPV_FORMAT_DOUBLE, &shadow)
         }
 
-        // "force" overrides ASS script styles completely; "scale" keeps ASS aesthetics while honoring scale/pos
         mpv_set_property_string(handle, "sub-ass-override", style.overrideAssStyle ? "force" : "scale")
     }
 
     private func mountExternalSubtitlesLocked(_ handle: OpaquePointer) {
         for (idx, sub) in externalSubtitles.enumerated() {
-            // Select the first matched external subtitle automatically if user hasn't manually turned subs off
             let flag = (idx == 0 && desiredSid == nil) ? "select" : "auto"
             sendCommand(handle, ["sub-add", sub.url, flag, sub.label])
         }
@@ -422,71 +563,7 @@ private final class MPVCore: @unchecked Sendable {
         }
     }
 
-    /// Upstream MPVKit #3 fix: MoltenVK only queries CAMetalLayer.drawableSize when the VO initializes.
-    /// On portrait <-> landscape rotation, reinitialize the libmpv VO cleanly on the newly-sized CAMetalLayer
-    /// while preserving exact playback position, pause state, mute state, fill mode, and subtitle state!
-    func reinitVOForNewOrientation(newWID: Int64) {
-        queue.async { [weak self] in
-            guard let self, let oldHandle = self.mpv, !self.destroyed, let urlStr = self.currentURLString else { return }
-
-            var pos: Double = self.cachedPosition
-            mpv_get_property(oldHandle, "time-pos", MPV_FORMAT_DOUBLE, &pos)
-            if !pos.isFinite || pos < 0 { pos = self.cachedPosition }
-
-            var pausedFlag: Int32 = self.isPausedState ? 1 : 0
-            mpv_get_property(oldHandle, "pause", MPV_FORMAT_FLAG, &pausedFlag)
-
-            self.destroyed = true
-            self.mpv = nil
-            mpv_set_wakeup_callback(oldHandle, nil, nil)
-            mpv_terminate_destroy(oldHandle)
-
-            self.currentWID = newWID
-            self.initHandle(wid: newWID)
-            guard let newHandle = self.mpv, !self.destroyed else { return }
-
-            var muteFlag: Int32 = (!self.active || self.currentMuted) ? 1 : 0
-            mpv_set_property(newHandle, "mute", MPV_FORMAT_FLAG, &muteFlag)
-
-            var panscan: Double = (self.currentFillMode == .fill) ? 1.0 : 0.0
-            mpv_set_property(newHandle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
-
-            var spd = self.currentRate
-            mpv_set_property(newHandle, "speed", MPV_FORMAT_DOUBLE, &spd)
-
-            self.applySubStyleLocked(newHandle, style: self.currentSubStyle)
-            var d = self.currentSubDelay
-            mpv_set_property(newHandle, "sub-delay", MPV_FORMAT_DOUBLE, &d)
-
-            var shouldPause: Int32 = (!self.active || pausedFlag != 0) ? 1 : 0
-            mpv_set_property(newHandle, "pause", MPV_FORMAT_FLAG, &shouldPause)
-            self.isPausedState = (shouldPause != 0)
-
-            mpv_set_property_string(newHandle, "http-header-fields", self.currentHTTPHeaders.joined(separator: ","))
-
-            let startOpt = String(format: "start=%.3f", pos)
-            self.sendCommand(newHandle, ["loadfile", urlStr, "replace", "-1", startOpt])
-        }
-    }
-
-    func setBackgrounded(_ bg: Bool) {
-        queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.destroyed else { return }
-            mpv_set_property_string(handle, "vid", bg ? "no" : "auto")
-        }
-    }
-
-    func teardown() {
-        queue.async { [weak self] in
-            guard let self, let handle = self.mpv else { return }
-            self.destroyed = true
-            self.mpv = nil
-            mpv_set_wakeup_callback(handle, nil, nil)
-            mpv_terminate_destroy(handle)
-        }
-    }
-
-    private func initHandle(wid: Int64) {
+    private func initHandleLocked(wid: Int64, forceSoftwareDecode: Bool) {
         guard let handle = mpv_create() else { return }
 
         var widCopy = wid
@@ -495,14 +572,19 @@ private final class MPVCore: @unchecked Sendable {
         mpv_set_option_string(handle, "vo", "gpu-next")
         mpv_set_option_string(handle, "gpu-api", "vulkan")
         mpv_set_option_string(handle, "gpu-context", "moltenvk")
-        mpv_set_option_string(handle, "hwdec", "videotoolbox")
+        // auto-safe prefers Apple VideoToolbox and automatically falls back to software decoding
+        // on unsupported/corrupt streams instead of freezing on a black screen!
+        mpv_set_option_string(handle, "hwdec", forceSoftwareDecode ? "no" : "auto-safe")
         mpv_set_option_string(handle, "hwdec-codecs", "all")
+        // Disable direct-rendering buffer sharing to prevent VideoToolbox IOSurface pool starvation on 10-bit/HEVC
+        mpv_set_option_string(handle, "vd-lavc-dr", "no")
 
         mpv_set_option_string(handle, "video-align-x", "0")
         mpv_set_option_string(handle, "video-align-y", "0")
         mpv_set_option_string(handle, "keepaspect", "yes")
         mpv_set_option_string(handle, "loop-file", "inf")
-        mpv_set_option_string(handle, "keep-open", "yes")
+        mpv_set_option_string(handle, "keep-open", "no")
+        mpv_set_option_string(handle, "reset-on-next-file", "all")
         mpv_set_option_string(handle, "cache", "yes")
         mpv_set_option_string(handle, "cache-secs", "20")
         mpv_set_option_string(handle, "demuxer-max-bytes", "32MiB")
@@ -511,6 +593,7 @@ private final class MPVCore: @unchecked Sendable {
         mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,multiple_requests=1")
         mpv_set_option_string(handle, "network-timeout", "20")
         mpv_set_option_string(handle, "video-sync", "audio")
+        mpv_set_option_string(handle, "framedrop", "vo")
         mpv_set_option_string(handle, "hr-seek", "no")
         mpv_set_option_string(handle, "vd-lavc-fast", "yes")
         mpv_set_option_string(handle, "ytdl", "no")
@@ -547,6 +630,54 @@ private final class MPVCore: @unchecked Sendable {
         }, ctx)
     }
 
+    private func checkVideoOutputHealthLocked(_ handle: OpaquePointer, currentPos: Double) {
+        guard self.active,
+              !self.isPausedState,
+              !self.isBufferingState,
+              !self.isBackgroundedState,
+              !self.hasTriggeredStallRecovery else {
+            return
+        }
+
+        // Only watch streams that actually contain a video track
+        var vid: Int64 = 0
+        guard mpv_get_property(handle, "vid", MPV_FORMAT_INT64, &vid) >= 0, vid > 0 else {
+            return
+        }
+
+        var voConfigured: Int32 = 0
+        mpv_get_property(handle, "vo-configured", MPV_FORMAT_FLAG, &voConfigured)
+
+        var estFps: Double = 0
+        mpv_get_property(handle, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &estFps)
+
+        let looksHealthy = (voConfigured != 0) && estFps > 0.5
+        if looksHealthy {
+            self.stallWatchStartTimePos = -1
+            self.stallWatchStartMonotonic = 0
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        if self.stallWatchStartTimePos < 0 {
+            self.stallWatchStartTimePos = currentPos
+            self.stallWatchStartMonotonic = now
+            return
+        }
+
+        let audioAdvanced = abs(currentPos - self.stallWatchStartTimePos)
+        let elapsedWall = now - self.stallWatchStartMonotonic
+        // Audio/clock clearly advancing >= 1.5s while VO is unconfigured or outputting 0 fps -> self-heal!
+        if audioAdvanced >= 1.5 && elapsedWall >= 1.8 {
+            self.hasTriggeredStallRecovery = true
+            let resumePos = currentPos
+            let cb = self.onVideoOutputStalled
+            DispatchQueue.main.async {
+                cb?(resumePos)
+            }
+        }
+    }
+
     private func emitBufferingUpdate(force: Bool = false) {
         guard self.active else { return }
         let now = CACurrentMediaTime()
@@ -567,7 +698,7 @@ private final class MPVCore: @unchecked Sendable {
     }
 
     func drainEvents() {
-        queue.async { [weak self] in
+        MPVCore.sharedQueue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.destroyed else { return }
             while true {
                 guard let eventPtr = mpv_wait_event(handle, 0) else { break }
@@ -581,8 +712,10 @@ private final class MPVCore: @unchecked Sendable {
                         mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &m)
                         mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &p)
                     }
+                    self.stallWatchStartTimePos = -1
+                    self.stallWatchStartMonotonic = 0
                     self.isBufferingState = true
-                    self.emitBufferingUpdate()
+                    self.emitBufferingUpdate(force: true)
                 case MPV_EVENT_FILE_LOADED:
                     if !self.active {
                         var m: Int32 = 1; var p: Int32 = 1
@@ -596,9 +729,11 @@ private final class MPVCore: @unchecked Sendable {
                         mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &m)
                         mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &p)
                     }
+                    self.stallWatchStartTimePos = -1
+                    self.stallWatchStartMonotonic = 0
                     self.isBufferingState = false
                     self.bufferPercent = 100
-                    self.emitBufferingUpdate()
+                    self.emitBufferingUpdate(force: true)
                     self.emitSubtitleTracksLocked(handle)
                 case MPV_EVENT_PROPERTY_CHANGE:
                     guard let dataPtr = event.data else { continue }
@@ -615,6 +750,7 @@ private final class MPVCore: @unchecked Sendable {
                                 let now = CACurrentMediaTime()
                                 if (now - self.lastTimeEmitMonotonic) >= 0.25 {
                                     self.lastTimeEmitMonotonic = now
+                                    self.checkVideoOutputHealthLocked(handle, currentPos: val)
                                     let pos = self.cachedPosition
                                     let dur = self.cachedDuration
                                     let cb = self.onTimeUpdate
@@ -637,7 +773,7 @@ private final class MPVCore: @unchecked Sendable {
                         let flag = valPtr.assumingMemoryBound(to: Int32.self).pointee != 0
                         if event.reply_userdata == 3 {
                             self.isPausedState = flag
-                            if self.active {
+                            if self.active && !self.isBackgroundedState {
                                 let cb = self.onPauseChanged
                                 DispatchQueue.main.async { cb?(flag) }
                             }
@@ -678,19 +814,24 @@ private final class MPVCore: @unchecked Sendable {
 #endif
 
 /// Unified high-performance player container:
-/// - Primary engine: `libmpv` (MPVKit) with MoltenVK + Apple VideoToolbox hardware decoding + native libass subtitles.
-/// - Secondary engine: Apple `AVPlayer` for 1080p HLS smooth transcode mode (or Simulator).
+/// - Enforces strict Single-Active-Engine invariant: offscreen cells tear down libmpv & destroy their
+///   CAMetalLayer immediately, eliminating VideoToolbox pool exhaustion and MoltenVK swapchain freezes.
+/// - Allocates a brand-new SafeMetalLayer on every video load / rotation / recovery so stale frames
+///   from a previously played video can NEVER remain stuck on screen!
 final class VideoSurfaceContainerView: UIView {
-    /// Global weak registry guaranteeing the Single-Audio-Owner invariant:
-    /// at most ONE VideoSurfaceContainerView may ever be unmuted & playing at any moment.
+    /// Global weak registry guaranteeing at most ONE live libmpv / MoltenVK / VideoToolbox session exists!
     private static let liveInstances = NSHashTable<VideoSurfaceContainerView>.weakObjects()
 
-    static func silenceAllExcept(_ activeContainer: VideoSurfaceContainerView?) {
+    static func teardownAllExcept(_ activeContainer: VideoSurfaceContainerView?) {
         for instance in liveInstances.allObjects {
             if instance !== activeContainer {
-                instance.setActive(false)
+                instance.clear()
             }
         }
+    }
+
+    static func silenceAllExcept(_ activeContainer: VideoSurfaceContainerView?) {
+        teardownAllExcept(activeContainer)
     }
 
     var onTimeUpdate: ((Double, Double) -> Void)? {
@@ -726,11 +867,15 @@ final class VideoSurfaceContainerView: UIView {
     private var currentHTTPHeaders: [String] = []
     private var usingAVPlayer: Bool = false
     private var isActiveSlot: Bool = false
+    private var userPaused: Bool = false
     private var desiredMuted: Bool = true
     private var desiredRate: Double = 1.0
     private var desiredFillMode: VideoFillMode = .fit
     private var desiredSubStyle: SubtitleStyleSettings = .default
     private var desiredSubDelay: Double = 0
+    private var lastKnownPosition: Double = 0
+    private var needsFreshVOOnBecomeActive: Bool = false
+    private var lastLoadedExternalSubs: [(url: String, label: String)] = []
 
     private var avPlayer: AVPlayer?
     private var avPlayerLayer: AVPlayerLayer?
@@ -738,10 +883,12 @@ final class VideoSurfaceContainerView: UIView {
     private var avEndObserver: NSObjectProtocol?
 
     #if canImport(Libmpv) && !targetEnvironment(simulator)
-    private let metalView = MPVMetalSurfaceView()
+    private var metalView: MPVMetalSurfaceView?
     private let mpvCore = MPVCore()
     private var pendingReinitWork: DispatchWorkItem?
     #endif
+
+    var isLoadedWithURL: Bool { currentURL != nil }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -750,13 +897,10 @@ final class VideoSurfaceContainerView: UIView {
         clipsToBounds = true
 
         #if canImport(Libmpv) && !targetEnvironment(simulator)
-        metalView.frame = bounds
-        metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        metalView.onOrientationOrSizeChanged = { [weak self] _, aspectFlipped in
-            guard let self, !self.usingAVPlayer, aspectFlipped else { return }
-            self.scheduleSwapchainReinit()
+        mpvCore.onVideoOutputStalled = { [weak self] resumePos in
+            guard let self, self.isActiveSlot, !self.usingAVPlayer, self.currentURL != nil else { return }
+            self.rebuildFreshMetalVO(overrideStartPos: resumePos, forceSoftwareDecode: true)
         }
-        addSubview(metalView)
         #endif
     }
 
@@ -776,22 +920,54 @@ final class VideoSurfaceContainerView: UIView {
         CATransaction.commit()
 
         #if canImport(Libmpv) && !targetEnvironment(simulator)
-        metalView.frame = bounds
-        metalView.syncMetalLayer(to: bounds)
+        if let mv = metalView {
+            mv.frame = bounds
+            mv.syncMetalLayer(to: bounds)
+        }
         #endif
     }
 
     #if canImport(Libmpv) && !targetEnvironment(simulator)
+    /// Replaces the current MPVMetalSurfaceView with a brand-new SafeMetalLayer so MoltenVK always gets
+    /// a virgin VkSurfaceKHR with zero stale IOSurface frames from previous videos!
+    private func installFreshMetalSurface() -> (newView: MPVMetalSurfaceView, oldView: MPVMetalSurfaceView?) {
+        let oldView = metalView
+        oldView?.onOrientationOrSizeChanged = nil
+        oldView?.removeFromSuperview()
+
+        let fresh = MPVMetalSurfaceView(frame: bounds)
+        fresh.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        fresh.onOrientationOrSizeChanged = { [weak self] _, aspectFlipped in
+            guard let self, !self.usingAVPlayer, self.isActiveSlot, aspectFlipped else { return }
+            self.scheduleSwapchainReinit()
+        }
+        addSubview(fresh)
+        fresh.syncMetalLayer(to: bounds)
+        metalView = fresh
+        return (fresh, oldView)
+    }
+
     private func scheduleSwapchainReinit() {
         pendingReinitWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.usingAVPlayer else { return }
-            self.metalView.syncMetalLayer(to: self.bounds)
-            let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(self.metalView.metalLayer).toOpaque()))
-            self.mpvCore.reinitVOForNewOrientation(newWID: wid)
+            guard let self, !self.usingAVPlayer, self.isActiveSlot, self.currentURL != nil else { return }
+            self.rebuildFreshMetalVO(overrideStartPos: nil, forceSoftwareDecode: nil)
         }
         pendingReinitWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func rebuildFreshMetalVO(overrideStartPos: Double?, forceSoftwareDecode: Bool?) {
+        pendingReinitWork?.cancel()
+        let (fresh, oldView) = installFreshMetalSurface()
+        let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(fresh.metalLayer).toOpaque()))
+        mpvCore.rebuildVO(
+            newWID: wid,
+            keepingOldSurfaceAlive: oldView,
+            overrideStartPos: overrideStartPos,
+            forceSoftwareDecode: forceSoftwareDecode,
+            preservePaused: userPaused
+        )
     }
     #endif
 
@@ -812,6 +988,9 @@ final class VideoSurfaceContainerView: UIView {
         desiredSubStyle = subStyle
         desiredSubDelay = subDelay
         isActiveSlot = active
+        userPaused = !active
+        lastLoadedExternalSubs = externalSubtitles
+        lastKnownPosition = startPosition
 
         #if canImport(Libmpv) && !targetEnvironment(simulator)
         let shouldUseAV = useHLSFallback
@@ -832,22 +1011,28 @@ final class VideoSurfaceContainerView: UIView {
         currentURL = url
         currentHTTPHeaders = httpHeaders
         usingAVPlayer = shouldUseAV
+        needsFreshVOOnBecomeActive = false
 
         if shouldUseAV {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            mpvCore.teardown()
-            metalView.isHidden = true
+            pendingReinitWork?.cancel()
+            let oldSurface = metalView
+            oldSurface?.onOrientationOrSizeChanged = nil
+            oldSurface?.removeFromSuperview()
+            metalView = nil
+            mpvCore.teardown(keepingAlive: oldSurface)
             #endif
             loadWithAVPlayer(url: url, startPosition: startPosition)
         } else {
             teardownAVPlayer()
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            metalView.isHidden = false
-            syncSurfaceLayout()
-            let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(metalView.metalLayer).toOpaque()))
+            pendingReinitWork?.cancel()
+            let (fresh, oldSurface) = installFreshMetalSurface()
+            let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(fresh.metalLayer).toOpaque()))
             mpvCore.load(
                 urlString: url.absoluteString,
                 metalLayerBitPattern: wid,
+                keepingPreviousSurfaceAlive: oldSurface,
                 active: active,
                 muted: muted,
                 fillMode: fillMode,
@@ -855,7 +1040,8 @@ final class VideoSurfaceContainerView: UIView {
                 subStyle: subStyle,
                 subDelay: subDelay,
                 startPosition: startPosition,
-                httpHeaders: httpHeaders
+                httpHeaders: httpHeaders,
+                forceSoftwareDecode: false
             )
             #endif
         }
@@ -864,15 +1050,95 @@ final class VideoSurfaceContainerView: UIView {
     func clear() {
         currentURL = nil
         currentHTTPHeaders = []
+        lastLoadedExternalSubs = []
         isActiveSlot = false
+        userPaused = true
+        needsFreshVOOnBecomeActive = false
         teardownAVPlayer()
         #if canImport(Libmpv) && !targetEnvironment(simulator)
-        mpvCore.stop()
+        pendingReinitWork?.cancel()
+        let oldSurface = metalView
+        oldSurface?.onOrientationOrSizeChanged = nil
+        oldSurface?.removeFromSuperview()
+        metalView = nil
+        mpvCore.teardown(keepingAlive: oldSurface)
+        #endif
+    }
+
+    // MARK: - iOS App Lifecycle GPU Protection
+
+    func handleWillResignActive(currentPosition: Double) {
+        if currentPosition.isFinite && currentPosition >= 0 {
+            lastKnownPosition = currentPosition
+        }
+        guard isActiveSlot, currentURL != nil else { return }
+        if usingAVPlayer {
+            avPlayer?.pause()
+        } else {
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            mpvCore.setBackgrounded(true)
+            #endif
+        }
+    }
+
+    func handleDidEnterBackground(currentPosition: Double) {
+        if currentPosition.isFinite && currentPosition >= 0 {
+            lastKnownPosition = currentPosition
+        }
+        guard isActiveSlot, currentURL != nil else { return }
+        needsFreshVOOnBecomeActive = true
+        if usingAVPlayer {
+            avPlayer?.pause()
+        } else {
+            #if canImport(Libmpv) && !targetEnvironment(simulator)
+            // Fully release Metal/MoltenVK & VideoToolbox before iOS freezes the process in background!
+            pendingReinitWork?.cancel()
+            let oldSurface = metalView
+            oldSurface?.onOrientationOrSizeChanged = nil
+            oldSurface?.removeFromSuperview()
+            metalView = nil
+            mpvCore.teardown(keepingAlive: oldSurface)
+            #endif
+        }
+    }
+
+    func handleDidBecomeActive() {
+        guard isActiveSlot, let url = currentURL else { return }
+        if usingAVPlayer {
+            if !userPaused { avPlayer?.rate = Float(desiredRate) }
+            return
+        }
+        #if canImport(Libmpv) && !targetEnvironment(simulator)
+        if needsFreshVOOnBecomeActive || metalView == nil {
+            needsFreshVOOnBecomeActive = false
+            let (fresh, oldSurface) = installFreshMetalSurface()
+            let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(fresh.metalLayer).toOpaque()))
+            mpvCore.load(
+                urlString: url.absoluteString,
+                metalLayerBitPattern: wid,
+                keepingPreviousSurfaceAlive: oldSurface,
+                active: true,
+                startPaused: userPaused,
+                muted: desiredMuted,
+                fillMode: desiredFillMode,
+                externalSubs: lastLoadedExternalSubs,
+                subStyle: desiredSubStyle,
+                subDelay: desiredSubDelay,
+                startPosition: lastKnownPosition,
+                httpHeaders: currentHTTPHeaders,
+                forceSoftwareDecode: false
+            )
+        } else {
+            mpvCore.setBackgrounded(false, restorePaused: userPaused)
+        }
         #endif
     }
 
     func setActive(_ active: Bool) {
         isActiveSlot = active
+        if !active { userPaused = true }
+        else { userPaused = false }
+
         if usingAVPlayer {
             guard let player = avPlayer else { return }
             if active {
@@ -893,19 +1159,23 @@ final class VideoSurfaceContainerView: UIView {
         if usingAVPlayer {
             guard let player = avPlayer else { return false }
             if player.timeControlStatus == .paused {
+                userPaused = false
                 player.rate = Float(desiredRate)
                 onPauseChanged?(false)
                 return false
             } else {
+                userPaused = true
                 player.pause()
                 onPauseChanged?(true)
                 return true
             }
         } else {
             #if canImport(Libmpv) && !targetEnvironment(simulator)
-            let paused = mpvCore.togglePlayPause()
-            onPauseChanged?(paused)
-            return paused
+            // Completely non-blocking toggle (never calls queue.sync on MainActor!)
+            userPaused.toggle()
+            mpvCore.setPaused(userPaused)
+            onPauseChanged?(userPaused)
+            return userPaused
             #else
             return false
             #endif
@@ -949,6 +1219,7 @@ final class VideoSurfaceContainerView: UIView {
 
     func seek(to seconds: Double, exact: Bool) {
         let clamped = max(0, seconds)
+        lastKnownPosition = clamped
         if usingAVPlayer {
             let cm = CMTime(seconds: clamped, preferredTimescale: 600)
             let tol: CMTime = exact ? .zero : CMTime(seconds: 0.4, preferredTimescale: 600)
@@ -1033,6 +1304,7 @@ final class VideoSurfaceContainerView: UIView {
             let cur = time.seconds
             let dur = player.currentItem?.duration.seconds ?? 0
             if cur.isFinite {
+                self.lastKnownPosition = cur
                 self.onTimeUpdate?(cur, dur.isFinite ? dur : 0)
             }
         }

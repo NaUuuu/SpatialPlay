@@ -46,7 +46,7 @@ final class VideoFeedCell: UICollectionViewCell {
         headerLoadTask?.cancel()
         headerLoadTask = nil
         representedVideoId = nil
-        playerContainer.setActive(false)
+        playerContainer.clear()
     }
 }
 
@@ -122,12 +122,34 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
             name: UIApplication.willResignActiveNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
 
         setupGestures()
     }
 
     @objc private func handleAppWillResignActive() {
         store.flushCurrentPlaybackProgress()
+        activeCell()?.playerContainer.handleWillResignActive(currentPosition: store.currentTime)
+    }
+
+    @objc private func handleAppDidEnterBackground() {
+        store.flushCurrentPlaybackProgress()
+        activeCell()?.playerContainer.handleDidEnterBackground(currentPosition: store.currentTime)
+    }
+
+    @objc private func handleAppDidBecomeActive() {
+        activeCell()?.playerContainer.handleDidBecomeActive()
     }
 
     deinit {
@@ -372,85 +394,102 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
         cell.headerLoadTask = nil
         cell.representedVideoId = item.id
 
-        let useSmooth = store.shouldUseSmoothHLS(for: item)
-        let hlsQ = store.effectiveHLSQuality
-        if let url = store.api.streamURL(for: item, forceSmoothHLS: useSmooth, hlsQuality: hlsQ) {
-            let isCurrent = indexPath.item == store.currentIndex
-            if isCurrent {
-                VideoSurfaceContainerView.silenceAllExcept(cell.playerContainer)
-            }
-            let extSubs: [(url: String, label: String)] = item.externalSubtitles.compactMap { sub in
-                guard let subUrl = store.api.subtitleURL(for: sub) else { return nil }
-                return (url: subUrl.absoluteString, label: sub.label)
-            }
-            let savedDelay = store.savedDelay(for: item)
-            let startPos = store.resumePosition(for: item)
+        wireCallbacks(for: cell, index: indexPath.item)
 
-            cell.playerContainer.onTimeUpdate = { [weak self] pos, dur in
-                guard let self, !self.store.isScrubbing, self.store.currentIndex == indexPath.item else { return }
-                self.store.handlePlaybackTimeUpdate(position: pos, duration: dur)
-            }
-            cell.playerContainer.onPauseChanged = { [weak self] paused in
-                guard let self, self.store.currentIndex == indexPath.item else { return }
-                self.store.isPaused = paused
-            }
-            cell.playerContainer.onBufferingUpdate = { [weak self] isBuf, pct, speedBps, bufDur in
-                guard let self, self.store.currentIndex == indexPath.item else { return }
-                self.store.isBuffering = isBuf
-                self.store.bufferPercent = pct
-                self.store.cacheSpeedBytesPerSec = speedBps
-                self.store.bufferedDuration = bufDur
-            }
-            cell.playerContainer.onSubtitleTracksUpdated = { [weak self] tracks in
-                guard let self, self.store.currentIndex == indexPath.item else { return }
-                self.store.activeSubtitleTracks = tracks
-            }
-
-            if item.isDirectCloud {
-                let targetId = item.id
-                let muted = store.isMuted
-                let fillMode = store.fillMode
-                let subStyle = store.subtitleStyle
-                cell.headerLoadTask = Task { [weak self, weak cell] in
-                    guard let self else { return }
-                    let headers = await self.store.directMPVHeaders(for: item)
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run {
-                        guard let cell, cell.representedVideoId == targetId else { return }
-                        let activeNow = (indexPath.item == self.store.currentIndex)
-                        if activeNow {
-                            VideoSurfaceContainerView.silenceAllExcept(cell.playerContainer)
-                        }
-                        cell.playerContainer.load(
-                            url: url,
-                            useHLSFallback: false,
-                            active: activeNow,
-                            muted: muted,
-                            fillMode: fillMode,
-                            externalSubtitles: extSubs,
-                            subStyle: subStyle,
-                            subDelay: savedDelay,
-                            startPosition: startPos,
-                            httpHeaders: headers
-                        )
-                    }
-                }
-            } else {
-                cell.playerContainer.load(
-                    url: url,
-                    useHLSFallback: false, // libmpv plays both direct stream & transcoded HLS natively while preserving full libass subtitles & speed HUD!
-                    active: isCurrent,
-                    muted: store.isMuted,
-                    fillMode: store.fillMode,
-                    externalSubtitles: extSubs,
-                    subStyle: store.subtitleStyle,
-                    subDelay: savedDelay,
-                    startPosition: startPos,
-                    httpHeaders: []
-                )
-            }
+        // STRICT SINGLE-ACTIVE-ENGINE INVARIANT:
+        // NEVER initialize libmpv / MoltenVK / VideoToolbox for offscreen prefetched cells!
+        // Only the active on-screen cell may own a live GPU/decoder session; offscreen cells stay clean black
+        // until `activateVisibleCell` fires as the swipe settles.
+        if indexPath.item == store.currentIndex {
+            loadCell(cell, item: item, index: indexPath.item)
+        } else {
+            cell.playerContainer.clear()
         }
         return cell
+    }
+
+    private func wireCallbacks(for cell: VideoFeedCell, index: Int) {
+        cell.playerContainer.onTimeUpdate = { [weak self] pos, dur in
+            guard let self, !self.store.isScrubbing, self.store.currentIndex == index else { return }
+            self.store.handlePlaybackTimeUpdate(position: pos, duration: dur)
+        }
+        cell.playerContainer.onPauseChanged = { [weak self] paused in
+            guard let self, self.store.currentIndex == index else { return }
+            self.store.isPaused = paused
+        }
+        cell.playerContainer.onBufferingUpdate = { [weak self] isBuf, pct, speedBps, bufDur in
+            guard let self, self.store.currentIndex == index else { return }
+            self.store.isBuffering = isBuf
+            self.store.bufferPercent = pct
+            self.store.cacheSpeedBytesPerSec = speedBps
+            self.store.bufferedDuration = bufDur
+        }
+        cell.playerContainer.onSubtitleTracksUpdated = { [weak self] tracks in
+            guard let self, self.store.currentIndex == index else { return }
+            self.store.activeSubtitleTracks = tracks
+        }
+    }
+
+    private func loadCell(_ cell: VideoFeedCell, item: VideoItem, index: Int) {
+        cell.headerLoadTask?.cancel()
+        cell.headerLoadTask = nil
+        cell.representedVideoId = item.id
+        wireCallbacks(for: cell, index: index)
+
+        let useSmooth = store.shouldUseSmoothHLS(for: item)
+        let hlsQ = store.effectiveHLSQuality
+        guard let url = store.api.streamURL(for: item, forceSmoothHLS: useSmooth, hlsQuality: hlsQ) else { return }
+
+        // Tear down EVERY other cell's libmpv/MoltenVK/VideoToolbox session before starting the active video!
+        VideoSurfaceContainerView.teardownAllExcept(cell.playerContainer)
+
+        let extSubs: [(url: String, label: String)] = item.externalSubtitles.compactMap { sub in
+            guard let subUrl = store.api.subtitleURL(for: sub) else { return nil }
+            return (url: subUrl.absoluteString, label: sub.label)
+        }
+        let savedDelay = store.savedDelay(for: item)
+        let startPos = store.resumePosition(for: item)
+
+        if item.isDirectCloud {
+            let targetId = item.id
+            let muted = store.isMuted
+            let fillMode = store.fillMode
+            let subStyle = store.subtitleStyle
+            cell.headerLoadTask = Task { [weak self, weak cell] in
+                guard let self else { return }
+                let headers = await self.store.directMPVHeaders(for: item)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let cell, cell.representedVideoId == targetId, self.store.currentIndex == index else { return }
+                    VideoSurfaceContainerView.teardownAllExcept(cell.playerContainer)
+                    cell.playerContainer.load(
+                        url: url,
+                        useHLSFallback: false,
+                        active: true,
+                        muted: muted,
+                        fillMode: fillMode,
+                        externalSubtitles: extSubs,
+                        subStyle: subStyle,
+                        subDelay: savedDelay,
+                        startPosition: startPos,
+                        httpHeaders: headers
+                    )
+                }
+            }
+        } else {
+            cell.playerContainer.load(
+                url: url,
+                useHLSFallback: false, // libmpv plays both direct stream & transcoded HLS natively while preserving full libass subtitles & speed HUD!
+                active: true,
+                muted: store.isMuted,
+                fillMode: store.fillMode,
+                externalSubtitles: extSubs,
+                subStyle: store.subtitleStyle,
+                subDelay: savedDelay,
+                startPosition: startPos,
+                httpHeaders: []
+            )
+        }
     }
 
     func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
@@ -459,7 +498,9 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
 
     func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
         if let videoCell = cell as? VideoFeedCell {
-            videoCell.playerContainer.setActive(false)
+            videoCell.headerLoadTask?.cancel()
+            videoCell.headerLoadTask = nil
+            videoCell.playerContainer.clear()
         }
     }
 
@@ -484,17 +525,20 @@ final class FeedPagerViewController: UIViewController, UICollectionViewDataSourc
 
     private func activateVisibleCell(at activeIdx: Int) {
         let activeCell = collectionView.cellForItem(at: IndexPath(item: activeIdx, section: 0)) as? VideoFeedCell
-        // Unconditionally silence EVERY other VideoSurfaceContainerView in memory (even offscreen / prefetched cells!)
-        VideoSurfaceContainerView.silenceAllExcept(activeCell?.playerContainer)
+        // Unconditionally tear down EVERY other VideoSurfaceContainerView in memory (zero leaked decoders/swapchains!)
+        VideoSurfaceContainerView.teardownAllExcept(activeCell?.playerContainer)
 
-        if let cell = activeCell {
-            if store.feedVideos.indices.contains(activeIdx) {
+        if let cell = activeCell, store.feedVideos.indices.contains(activeIdx) {
+            let item = store.feedVideos[activeIdx]
+            if !cell.playerContainer.isLoadedWithURL || cell.representedVideoId != item.id {
+                loadCell(cell, item: item, index: activeIdx)
+            } else {
                 cell.playerContainer.applySubtitleStyle(store.subtitleStyle)
                 cell.playerContainer.setSubtitleDelay(store.currentSubtitleDelay)
+                cell.playerContainer.setMuted(store.isMuted)
+                cell.playerContainer.setFillMode(store.fillMode)
+                cell.playerContainer.setActive(true)
             }
-            cell.playerContainer.setMuted(store.isMuted)
-            cell.playerContainer.setFillMode(store.fillMode)
-            cell.playerContainer.setActive(true)
         }
     }
 }
