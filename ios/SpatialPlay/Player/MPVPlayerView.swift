@@ -119,10 +119,10 @@ private final class MPVCore: @unchecked Sendable {
     private var lastBufEmitMonotonic: CFTimeInterval = 0
     private var lastEmittedBufferingFlag: Bool = false
 
-    // Frozen-frame / black-screen watchdog state (detects audio playing while VO outputs 0 frames)
+    // Frozen-frame / black-screen watchdog state (detects audio playing while VO genuinely fails)
     private var stallWatchStartTimePos: Double = -1
     private var stallWatchStartMonotonic: CFTimeInterval = 0
-    private var hasTriggeredStallRecovery: Bool = false
+    private var stallRecoveryCount: Int = 0
 
     // Subtitle & HTTP header state preserved across orientation/recovery reinit
     private var externalSubtitles: [(url: String, label: String)] = []
@@ -135,7 +135,7 @@ private final class MPVCore: @unchecked Sendable {
     var onPauseChanged: ((Bool) -> Void)?
     var onBufferingUpdate: ((Bool, Int, Int64, Double) -> Void)?
     var onSubtitleTracksUpdated: (([SubtitleTrackInfo]) -> Void)?
-    var onVideoOutputStalled: ((Double) -> Void)?
+    var onVideoOutputStalled: ((Double, Bool) -> Void)?
 
     deinit {
         if let handle = mpv {
@@ -190,7 +190,7 @@ private final class MPVCore: @unchecked Sendable {
             self.isBackgroundedState = false
             self.stallWatchStartTimePos = -1
             self.stallWatchStartMonotonic = 0
-            self.hasTriggeredStallRecovery = forceSoftwareDecode // Already recovering if forced SW decode
+            self.stallRecoveryCount = forceSoftwareDecode ? 2 : 0
 
             self.initHandleLocked(wid: metalLayerBitPattern, forceSoftwareDecode: forceSoftwareDecode)
             guard let handle = self.mpv, !self.destroyed else { return }
@@ -437,7 +437,7 @@ private final class MPVCore: @unchecked Sendable {
             self.stallWatchStartTimePos = -1
             self.stallWatchStartMonotonic = 0
             if forceSoftwareDecode == true {
-                self.hasTriggeredStallRecovery = true
+                self.stallRecoveryCount = 2
             }
 
             self.initHandleLocked(wid: newWID, forceSoftwareDecode: useSW)
@@ -572,12 +572,10 @@ private final class MPVCore: @unchecked Sendable {
         mpv_set_option_string(handle, "vo", "gpu-next")
         mpv_set_option_string(handle, "gpu-api", "vulkan")
         mpv_set_option_string(handle, "gpu-context", "moltenvk")
-        // auto-safe prefers Apple VideoToolbox and automatically falls back to software decoding
-        // on unsupported/corrupt streams instead of freezing on a black screen!
-        mpv_set_option_string(handle, "hwdec", forceSoftwareDecode ? "no" : "auto-safe")
+        // True zero-copy Apple VideoToolbox -> MoltenVK IOSurface hardware decoding!
+        // (Only drops to software decoding if a corrupt stream genuinely fails VO twice.)
+        mpv_set_option_string(handle, "hwdec", forceSoftwareDecode ? "no" : "videotoolbox")
         mpv_set_option_string(handle, "hwdec-codecs", "all")
-        // Disable direct-rendering buffer sharing to prevent VideoToolbox IOSurface pool starvation on 10-bit/HEVC
-        mpv_set_option_string(handle, "vd-lavc-dr", "no")
 
         mpv_set_option_string(handle, "video-align-x", "0")
         mpv_set_option_string(handle, "video-align-y", "0")
@@ -635,24 +633,27 @@ private final class MPVCore: @unchecked Sendable {
               !self.isPausedState,
               !self.isBufferingState,
               !self.isBackgroundedState,
-              !self.hasTriggeredStallRecovery else {
+              self.stallRecoveryCount < 2 else {
             return
         }
 
-        // Only watch streams that actually contain a video track
+        // Only watch streams that actually contain an active video track
         var vid: Int64 = 0
         guard mpv_get_property(handle, "vid", MPV_FORMAT_INT64, &vid) >= 0, vid > 0 else {
             return
         }
 
-        var voConfigured: Int32 = 0
-        mpv_get_property(handle, "vo-configured", MPV_FORMAT_FLAG, &voConfigured)
+        var voConfigured: Int32 = 1
+        let voRc = mpv_get_property(handle, "vo-configured", MPV_FORMAT_FLAG, &voConfigured)
+        let voFailed = (voRc >= 0 && voConfigured == 0)
 
+        // IMPORTANT: Only trust `estimated-vf-fps` when mpv actually reports it (rc >= 0)!
+        // If unavailable (rc < 0), assume healthy so we NEVER falsely downgrade healthy VideoToolbox playback to CPU!
         var estFps: Double = 0
-        mpv_get_property(handle, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &estFps)
+        let fpsRc = mpv_get_property(handle, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &estFps)
+        let fpsReportedZero = (fpsRc >= 0 && estFps <= 0.01)
 
-        let looksHealthy = (voConfigured != 0) && estFps > 0.5
-        if looksHealthy {
+        if !voFailed && !fpsReportedZero {
             self.stallWatchStartTimePos = -1
             self.stallWatchStartMonotonic = 0
             return
@@ -667,13 +668,16 @@ private final class MPVCore: @unchecked Sendable {
 
         let audioAdvanced = abs(currentPos - self.stallWatchStartTimePos)
         let elapsedWall = now - self.stallWatchStartMonotonic
-        // Audio/clock clearly advancing >= 1.5s while VO is unconfigured or outputting 0 fps -> self-heal!
-        if audioAdvanced >= 1.5 && elapsedWall >= 1.8 {
-            self.hasTriggeredStallRecovery = true
+        // Audio/clock clearly advancing >= 2.0s for >= 2.5s while VO is genuinely broken -> self-heal!
+        if audioAdvanced >= 2.0 && elapsedWall >= 2.5 {
+            self.stallRecoveryCount += 1
+            // Attempt 1: rebuild fresh SafeMetalLayer while KEEPING VideoToolbox hardware decoding!
+            // Attempt 2: only if hardware VO still fails, fall back to software decoding for this broken stream.
+            let shouldUseSoftware = (self.stallRecoveryCount >= 2)
             let resumePos = currentPos
             let cb = self.onVideoOutputStalled
             DispatchQueue.main.async {
-                cb?(resumePos)
+                cb?(resumePos, shouldUseSoftware)
             }
         }
     }
@@ -897,9 +901,9 @@ final class VideoSurfaceContainerView: UIView {
         clipsToBounds = true
 
         #if canImport(Libmpv) && !targetEnvironment(simulator)
-        mpvCore.onVideoOutputStalled = { [weak self] resumePos in
+        mpvCore.onVideoOutputStalled = { [weak self] resumePos, useSoftware in
             guard let self, self.isActiveSlot, !self.usingAVPlayer, self.currentURL != nil else { return }
-            self.rebuildFreshMetalVO(overrideStartPos: resumePos, forceSoftwareDecode: true)
+            self.rebuildFreshMetalVO(overrideStartPos: resumePos, forceSoftwareDecode: useSoftware)
         }
         #endif
     }

@@ -76,6 +76,8 @@ public sealed class ServerCore
     private bool _darkTheme;
 
     private List<VideoItem> _localVideos = new();
+    private bool _hasScannedLocalOnce;
+    private string _lastLocalFingerprint = "";
     private List<VideoItem> _videos = new();
     private Dictionary<string, VideoItem> _videoById = new();
     private Dictionary<string, SubtitleItem> _subtitleById = new();
@@ -107,7 +109,8 @@ public sealed class ServerCore
             _rootDirs.Add(ExeDir);
             SaveState();
         }
-        ScanLocalVideos();
+        Rclone.LoadDiskIndexCache();
+        ScanLocalVideos(forceRebuild: true);
     }
 
     public static string MakeId(string input)
@@ -171,13 +174,13 @@ public sealed class ServerCore
             }
         }, _cts.Token);
 
-        // Local 3-second scanner
+        // Local 10-second scanner (fingerprint-guarded: 0 lock & 0 rebuild when local files haven't changed!)
         _ = Task.Run(async () =>
         {
             while (!_cts.IsCancellationRequested)
             {
-                try { await Task.Delay(3000, _cts.Token); } catch { break; }
-                ScanLocalVideos();
+                try { await Task.Delay(10000, _cts.Token); } catch { break; }
+                ScanLocalVideos(forceRebuild: false);
             }
         }, _cts.Token);
 
@@ -559,7 +562,7 @@ public sealed class ServerCore
     // Local Video Scanner & Unified Merge
     // =========================================================================
 
-    public void ScanLocalVideos()
+    public void ScanLocalVideos(bool forceRebuild = false)
     {
         lock (_scanLock)
         {
@@ -575,6 +578,26 @@ public sealed class ServerCore
                 var folderBase = new DirectoryInfo(rootDir).Name;
                 WalkDirectorySafe(rootDir, rootDir, folderBase, seen, list);
             }
+
+            // Compute fast order-independent fingerprint so unchanged local dirs NEVER trigger a 17,000-item full lock rebuild!
+            long totalSize = 0;
+            ulong xorHash = 0;
+            foreach (var v in list)
+            {
+                totalSize += v.Size;
+                ulong h = (ulong)StringComparer.Ordinal.GetHashCode(v.Id)
+                    ^ ((ulong)v.ModTime * 1099511628211UL)
+                    ^ ((ulong)v.Size * 14695981039346656037UL)
+                    ^ ((ulong)v.Subtitles.Count << 32);
+                xorHash ^= h;
+            }
+            var fp = $"{list.Count}:{totalSize}:{xorHash:x16}";
+            if (!forceRebuild && _hasScannedLocalOnce && fp == _lastLocalFingerprint)
+            {
+                return;
+            }
+            _hasScannedLocalOnce = true;
+            _lastLocalFingerprint = fp;
 
             lock (_stateLock) _localVideos = list;
             RebuildMergedVideos();
@@ -1337,7 +1360,7 @@ public sealed class ServerCore
                     _collectionProgressMap.Remove(k);
                 SaveStateLocked();
             }
-            ScanLocalVideos();
+            ScanLocalVideos(forceRebuild: true);
 
             if (deletedIds.Count == 0 && failed.Count > 0)
                 return Results.Json(new { ok = false, error = string.Join("; ", failed), deletedIds, deletedCount = 0 });
@@ -1447,14 +1470,14 @@ public sealed class ServerCore
             }
 
             SaveState();
-            ScanLocalVideos();
+            ScanLocalVideos(forceRebuild: true);
             return Results.Json(new { ok = true, deletedCount = deleted, deletedIds, freedBytes = freed, failedFiles = failed });
         });
 
         app.MapGet("/api/rescan", async (HttpContext ctx) =>
         {
-            ScanLocalVideos();
-            if (ctx.Request.Query["cloud"] != "0") await Rclone.ScanSourcesAsync();
+            ScanLocalVideos(forceRebuild: true);
+            if (ctx.Request.Query["cloud"] != "0") await Rclone.ScanSourcesAsync(forceRefresh: true);
             var (scanning, _, _, _) = Rclone.GetCloudSnapshot();
             lock (_stateLock)
             {
@@ -1590,7 +1613,7 @@ public sealed class ServerCore
 
         app.MapPost("/api/rclone/rescan", async () =>
         {
-            var err = await Rclone.ScanSourcesAsync();
+            var err = await Rclone.ScanSourcesAsync(forceRefresh: true);
             if (err != null) return Results.Json(new { ok = false, error = err });
             return Results.Json(new { ok = true });
         });

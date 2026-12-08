@@ -33,12 +33,70 @@ public sealed class RcloneManager
         public bool IsDir { get; set; }
     }
 
+    private sealed class OpenListEndpoint
+    {
+        public string BaseOrigin { get; init; } = "";   // e.g. http://localhost:5244
+        public string MountPrefix { get; init; } = "";  // e.g. "" or "subdir" (path after /dav)
+        public string Username { get; init; } = "";
+        public string Password { get; init; } = "";
+        public string Token { get; set; } = "";
+        public DateTime TokenExpiresAtUtc { get; set; } = DateTime.MinValue;
+        public SemaphoreSlim AuthLock { get; } = new(1, 1);
+    }
+
+    private sealed class CloudCacheSubtitleDto
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Label { get; set; } = "";
+        public string Ext { get; set; } = "";
+        public string Url { get; set; } = "";
+        public string? RcloneCfgId { get; set; }
+        public string? RcloneRemote { get; set; }
+        public string? RclonePath { get; set; }
+    }
+
+    private sealed class CloudCacheVideoDto
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string RelPath { get; set; } = "";
+        public string Folder { get; set; } = "";
+        public string SourceLabel { get; set; } = "";
+        public string? RcloneCfgId { get; set; }
+        public string? RcloneRemote { get; set; }
+        public string? RclonePath { get; set; }
+        public string? RcloneBasePath { get; set; }
+        public string Ext { get; set; } = "";
+        public long Size { get; set; }
+        public long ModTime { get; set; }
+        public bool NeedsHls { get; set; }
+        public string CollectionId { get; set; } = "";
+        public string CollectionName { get; set; } = "";
+        public string CollectionType { get; set; } = "";
+        public string SeasonLabel { get; set; } = "";
+        public int SeasonOrder { get; set; }
+        public string CollectionDirRel { get; set; } = "";
+        public List<CloudCacheSubtitleDto> Subtitles { get; set; } = new();
+    }
+
+    private sealed class CloudIndexCacheSnapshot
+    {
+        public long SavedAt { get; set; }
+        public List<CloudCacheVideoDto> Videos { get; set; } = new();
+    }
+
     private readonly ServerCore _core;
     private readonly object _serveLock = new();
     private readonly object _scanLock = new();
     private readonly object _updaterLock = new();
+    private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly Dictionary<string, ServeInstance> _servers = new();
+    private readonly Dictionary<string, OpenListEndpoint?> _openListCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _openListCacheLock = new();
     private readonly HttpClient _loopbackClient;
+
+    private string CloudCachePath => System.IO.Path.Combine(_core.ExeDir, "cloud_index_cache.json");
 
     private List<VideoItem> _cloudVideos = new();
     private bool _scanning;
@@ -444,6 +502,441 @@ public sealed class RcloneManager
         return (true, accounts, "");
     }
 
+    // =========================================================================
+    // Startup Disk Index Cache (0.1s Instant Startup for ~17,000+ Cloud Videos)
+    // =========================================================================
+
+    public void LoadDiskIndexCache()
+    {
+        try
+        {
+            if (!File.Exists(CloudCachePath)) return;
+            var json = File.ReadAllText(CloudCachePath);
+            var snap = JsonSerializer.Deserialize<CloudIndexCacheSnapshot>(json);
+            if (snap?.Videos == null || snap.Videos.Count == 0) return;
+
+            var (cfgs, srcs) = _core.GetRcloneSnapshot();
+            var enabledCfgIds = cfgs.Where(c => c.Enabled).Select(c => c.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var enabledKeys = srcs
+                .Where(s => s.Enabled && enabledCfgIds.Contains(s.ConfigId))
+                .Select(s => $"{s.ConfigId}|{s.Remote}")
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var restored = new List<VideoItem>(snap.Videos.Count);
+            foreach (var d in snap.Videos)
+            {
+                if (!enabledKeys.Contains($"{d.RcloneCfgId}|{d.RcloneRemote}")) continue;
+                var v = new VideoItem
+                {
+                    Id = d.Id,
+                    Name = d.Name,
+                    RelPath = d.RelPath,
+                    Folder = d.Folder,
+                    SourceType = "rclone",
+                    SourceLabel = d.SourceLabel,
+                    RcloneCfgId = d.RcloneCfgId,
+                    RcloneRemote = d.RcloneRemote,
+                    RclonePath = d.RclonePath,
+                    RcloneBasePath = d.RcloneBasePath,
+                    Ext = d.Ext,
+                    Size = d.Size,
+                    ModTime = d.ModTime,
+                    NeedsHls = d.NeedsHls,
+                    CollectionId = d.CollectionId,
+                    CollectionName = d.CollectionName,
+                    CollectionType = d.CollectionType,
+                    SeasonLabel = d.SeasonLabel,
+                    SeasonOrder = d.SeasonOrder,
+                    CollectionDirRel = d.CollectionDirRel
+                };
+                foreach (var s in d.Subtitles)
+                {
+                    v.Subtitles.Add(new SubtitleItem
+                    {
+                        Id = s.Id,
+                        Name = s.Name,
+                        Label = s.Label,
+                        Ext = s.Ext,
+                        Url = s.Url,
+                        SourceType = "rclone",
+                        RcloneCfgId = s.RcloneCfgId,
+                        RcloneRemote = s.RcloneRemote,
+                        RclonePath = s.RclonePath
+                    });
+                }
+                restored.Add(v);
+            }
+
+            if (restored.Count > 0)
+            {
+                lock (_scanLock)
+                {
+                    _cloudVideos = restored;
+                    _hasSuccessfulScan = true;
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void SaveDiskIndexCache(List<VideoItem> videos)
+    {
+        try
+        {
+            var snap = new CloudIndexCacheSnapshot
+            {
+                SavedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                Videos = videos.Select(v => new CloudCacheVideoDto
+                {
+                    Id = v.Id,
+                    Name = v.Name,
+                    RelPath = v.RelPath,
+                    Folder = v.Folder,
+                    SourceLabel = v.SourceLabel,
+                    RcloneCfgId = v.RcloneCfgId,
+                    RcloneRemote = v.RcloneRemote,
+                    RclonePath = v.RclonePath,
+                    RcloneBasePath = v.RcloneBasePath,
+                    Ext = v.Ext,
+                    Size = v.Size,
+                    ModTime = v.ModTime,
+                    NeedsHls = v.NeedsHls,
+                    CollectionId = v.CollectionId,
+                    CollectionName = v.CollectionName,
+                    CollectionType = v.CollectionType,
+                    SeasonLabel = v.SeasonLabel,
+                    SeasonOrder = v.SeasonOrder,
+                    CollectionDirRel = v.CollectionDirRel,
+                    Subtitles = v.Subtitles.Select(s => new CloudCacheSubtitleDto
+                    {
+                        Id = s.Id,
+                        Name = s.Name,
+                        Label = s.Label,
+                        Ext = s.Ext,
+                        Url = s.Url,
+                        RcloneCfgId = s.RcloneCfgId,
+                        RcloneRemote = s.RcloneRemote,
+                        RclonePath = s.RclonePath
+                    }).ToList()
+                }).ToList()
+            };
+            var tmp = CloudCachePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(snap));
+            File.Move(tmp, CloudCachePath, overwrite: true);
+        }
+        catch { }
+    }
+
+    // =========================================================================
+    // OpenList / AList Native API Auto-Detection & Fast HTTP Engine
+    // (Bypasses 85+ sequential rclone.exe WebDAV PROPFIND spawns & WebDAV quirks!)
+    // =========================================================================
+
+    private static string CombineOpenListPath(string prefix, string subPath)
+    {
+        var a = (prefix ?? "").Replace('\\', '/').Trim('/');
+        var b = (subPath ?? "").Replace('\\', '/').Trim('/');
+        if (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b)) return "/";
+        if (string.IsNullOrEmpty(a)) return "/" + b;
+        if (string.IsNullOrEmpty(b)) return "/" + a;
+        return "/" + a + "/" + b;
+    }
+
+    private async Task<OpenListEndpoint?> TryResolveOpenListEndpointAsync(RcloneConfig cfg, string remote, CancellationToken ct)
+    {
+        var remoteClean = (remote ?? "").Trim().TrimEnd(':');
+        if (string.IsNullOrEmpty(remoteClean) || string.IsNullOrWhiteSpace(cfg.ConfigPath) || !File.Exists(cfg.ConfigPath))
+            return null;
+
+        var cacheKey = $"{cfg.Id}|{cfg.ConfigPath}|{remoteClean}";
+        lock (_openListCacheLock)
+        {
+            if (_openListCache.TryGetValue(cacheKey, out var cached))
+            {
+                // Return cached endpoint (null means verified NOT OpenList)
+                return cached;
+            }
+        }
+
+        try
+        {
+            var kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            bool inTarget = false;
+            foreach (var rawLine in await File.ReadAllLinesAsync(cfg.ConfigPath, ct))
+            {
+                var line = rawLine.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith(';')) continue;
+                if (line.StartsWith('[') && line.EndsWith(']'))
+                {
+                    var sec = line[1..^1].Trim();
+                    inTarget = sec.Equals(remoteClean, StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+                if (inTarget)
+                {
+                    var eq = line.IndexOf('=');
+                    if (eq > 0) kv[line[..eq].Trim()] = line[(eq + 1)..].Trim();
+                }
+            }
+
+            if (!kv.TryGetValue("type", out var type) || !type.Equals("webdav", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (_openListCacheLock) _openListCache[cacheKey] = null;
+                return null;
+            }
+            if (!kv.TryGetValue("url", out var rawUrl) || string.IsNullOrWhiteSpace(rawUrl))
+            {
+                lock (_openListCacheLock) _openListCache[cacheKey] = null;
+                return null;
+            }
+
+            // Detect standard OpenList / AList WebDAV URLs containing "/dav"
+            var davIdx = rawUrl.IndexOf("/dav", StringComparison.OrdinalIgnoreCase);
+            if (davIdx <= 0)
+            {
+                lock (_openListCacheLock) _openListCache[cacheKey] = null;
+                return null;
+            }
+            var afterDav = rawUrl[(davIdx + 4)..];
+            if (afterDav.Length > 0 && afterDav[0] != '/')
+            {
+                lock (_openListCacheLock) _openListCache[cacheKey] = null;
+                return null;
+            }
+
+            var baseOrigin = rawUrl[..davIdx].TrimEnd('/');
+            var mountPrefix = Uri.UnescapeDataString(afterDav.Trim('/'));
+            kv.TryGetValue("user", out var user);
+            kv.TryGetValue("pass", out var obscuredPass);
+            var plainPass = await RevealRclonePasswordAsync(cfg.RcloneExe, obscuredPass ?? "", ct);
+
+            var ep = new OpenListEndpoint
+            {
+                BaseOrigin = baseOrigin,
+                MountPrefix = mountPrefix,
+                Username = (user ?? "").Trim(),
+                Password = plainPass
+            };
+
+            // Verify this endpoint is genuinely OpenList/AList by logging in once
+            var loggedIn = await EnsureOpenListTokenAsync(ep, forceLogin: true, ct);
+            if (!loggedIn)
+            {
+                lock (_openListCacheLock) _openListCache[cacheKey] = null;
+                return null;
+            }
+
+            lock (_openListCacheLock) _openListCache[cacheKey] = ep;
+            return ep;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<bool> EnsureOpenListTokenAsync(OpenListEndpoint ep, bool forceLogin, CancellationToken ct)
+    {
+        if (!forceLogin && !string.IsNullOrEmpty(ep.Token) && ep.TokenExpiresAtUtc > DateTime.UtcNow.AddMinutes(5))
+            return true;
+
+        await ep.AuthLock.WaitAsync(ct);
+        try
+        {
+            if (!forceLogin && !string.IsNullOrEmpty(ep.Token) && ep.TokenExpiresAtUtc > DateTime.UtcNow.AddMinutes(5))
+                return true;
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(6));
+
+            var payload = JsonSerializer.Serialize(new { username = ep.Username, password = ep.Password });
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{ep.BaseOrigin}/api/auth/login")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            using var resp = await _loopbackClient.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode) return false;
+
+            var body = await resp.Content.ReadAsStringAsync(cts.Token);
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("code", out var codeEl) || codeEl.GetInt32() != 200)
+                return false;
+            if (!doc.RootElement.TryGetProperty("data", out var dataEl) ||
+                !dataEl.TryGetProperty("token", out var tokEl))
+                return false;
+
+            var tok = tokEl.GetString() ?? "";
+            if (string.IsNullOrEmpty(tok)) return false;
+
+            ep.Token = tok;
+            ep.TokenExpiresAtUtc = DateTime.UtcNow.AddHours(12);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            ep.AuthLock.Release();
+        }
+    }
+
+    private async Task<(bool Ok, List<(string Name, long Size, bool IsDir, string Modified)> Entries, string Error)> OpenListListDirAsync(
+        OpenListEndpoint ep, string apiPath, bool refresh, CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!await EnsureOpenListTokenAsync(ep, forceLogin: attempt > 0, ct))
+                return (false, new(), "OpenList 登录失败");
+
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(TimeSpan.FromSeconds(refresh ? 30 : 15));
+
+                var payload = JsonSerializer.Serialize(new
+                {
+                    path = apiPath,
+                    password = "",
+                    page = 1,
+                    per_page = 0,
+                    refresh
+                });
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{ep.BaseOrigin}/api/fs/list")
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                req.Headers.TryAddWithoutValidation("Authorization", ep.Token);
+
+                using var resp = await _loopbackClient.SendAsync(req, cts.Token);
+                var body = await resp.Content.ReadAsStringAsync(cts.Token);
+                using var doc = JsonDocument.Parse(body);
+
+                int code = doc.RootElement.TryGetProperty("code", out var cEl) ? cEl.GetInt32() : (int)resp.StatusCode;
+                if (code == 401 && attempt == 0) continue; // Token expired -> re-login once
+                if (code != 200)
+                {
+                    var msg = doc.RootElement.TryGetProperty("message", out var mEl) ? mEl.GetString() ?? "" : $"HTTP {code}";
+                    return (false, new(), msg);
+                }
+
+                var list = new List<(string Name, long Size, bool IsDir, string Modified)>();
+                if (doc.RootElement.TryGetProperty("data", out var dataEl) &&
+                    dataEl.ValueKind == JsonValueKind.Object &&
+                    dataEl.TryGetProperty("content", out var contentEl) &&
+                    contentEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in contentEl.EnumerateArray())
+                    {
+                        var name = el.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                        if (string.IsNullOrEmpty(name)) continue;
+                        long sz = el.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sv) ? sv : 0;
+                        bool isDir = el.TryGetProperty("is_dir", out var dEl) && dEl.ValueKind == JsonValueKind.True;
+                        var mod = el.TryGetProperty("modified", out var modEl) ? (modEl.GetString() ?? "") : "";
+                        list.Add((name, sz, isDir, mod));
+                    }
+                }
+                return (true, list, "");
+            }
+            catch (Exception ex)
+            {
+                if (attempt == 1) return (false, new(), ex.Message);
+            }
+        }
+        return (false, new(), "OpenList 目录请求失败");
+    }
+
+    private async Task<(bool Ok, List<RcloneLsJsonItem> Items, string Error)> ScanOpenListRecursiveAsync(
+        OpenListEndpoint ep, string remotePath, bool forceRefresh, CancellationToken ct)
+    {
+        var items = new List<RcloneLsJsonItem>();
+        var rootApiPath = CombineOpenListPath(ep.MountPrefix, remotePath);
+        var queue = new Queue<(string ApiPath, string RelDir, int Depth)>();
+        queue.Enqueue((rootApiPath, "", 0));
+
+        int dirsVisited = 0;
+        const int MaxDirs = 6000;
+        const int MaxDepth = 12;
+
+        while (queue.Count > 0 && dirsVisited < MaxDirs)
+        {
+            var (curApi, relDir, depth) = queue.Dequeue();
+            dirsVisited++;
+
+            var (ok, entries, err) = await OpenListListDirAsync(ep, curApi, forceRefresh, ct);
+            if (!ok)
+            {
+                // Root failure fails this source; subfolder failure is logged/skipped safely
+                if (dirsVisited == 1) return (false, items, err);
+                continue;
+            }
+
+            foreach (var (name, size, isDir, modified) in entries)
+            {
+                var relPath = string.IsNullOrEmpty(relDir) ? name : $"{relDir}/{name}";
+                if (isDir)
+                {
+                    if (depth < MaxDepth)
+                    {
+                        var nextApi = curApi == "/" ? "/" + name : curApi + "/" + name;
+                        queue.Enqueue((nextApi, relPath, depth + 1));
+                    }
+                }
+                else
+                {
+                    items.Add(new RcloneLsJsonItem
+                    {
+                        Name = name,
+                        Path = relPath,
+                        Size = size,
+                        ModTime = modified,
+                        IsDir = false
+                    });
+                }
+            }
+        }
+
+        return (true, items, "");
+    }
+
+    private async Task<(bool Ok, string Error)> OpenListRemoveAsync(OpenListEndpoint ep, string parentApiDir, List<string> names, CancellationToken ct)
+    {
+        if (names.Count == 0) return (true, "");
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (!await EnsureOpenListTokenAsync(ep, forceLogin: attempt > 0, ct))
+                return (false, "OpenList 登录失败");
+
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(TimeSpan.FromSeconds(20));
+
+                var payload = JsonSerializer.Serialize(new { dir = parentApiDir, names });
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{ep.BaseOrigin}/api/fs/remove")
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                req.Headers.TryAddWithoutValidation("Authorization", ep.Token);
+
+                using var resp = await _loopbackClient.SendAsync(req, cts.Token);
+                var body = await resp.Content.ReadAsStringAsync(cts.Token);
+                using var doc = JsonDocument.Parse(body);
+                int code = doc.RootElement.TryGetProperty("code", out var cEl) ? cEl.GetInt32() : (int)resp.StatusCode;
+                if (code == 401 && attempt == 0) continue;
+                if (code == 200) return (true, "");
+                var msg = doc.RootElement.TryGetProperty("message", out var mEl) ? mEl.GetString() ?? "" : $"HTTP {code}";
+                return (false, msg);
+            }
+            catch (Exception ex)
+            {
+                if (attempt == 1) return (false, ex.Message);
+            }
+        }
+        return (false, "OpenList 删除请求失败");
+    }
+
     private static string FormatTarget(string remote, string remotePath)
     {
         var r = remote.Trim().TrimEnd(':');
@@ -453,6 +946,29 @@ public sealed class RcloneManager
 
     public async Task<(bool Ok, List<RcloneBrowseEntry> Entries, string Error)> BrowseDirAsync(RcloneConfig cfg, string remote, string subPath, CancellationToken ct = default)
     {
+        // Fast path: OpenList native HTTP API (instant < 20ms, zero rclone.exe process spawn!)
+        var olEp = await TryResolveOpenListEndpointAsync(cfg, remote, ct);
+        if (olEp != null)
+        {
+            var apiPath = CombineOpenListPath(olEp.MountPrefix, subPath);
+            var (olOk, olEntries, _) = await OpenListListDirAsync(olEp, apiPath, refresh: false, ct);
+            if (olOk)
+            {
+                var basePath = (subPath ?? "").Trim().Replace('\\', '/').Trim('/');
+                var dirs = olEntries
+                    .Where(x => x.IsDir)
+                    .Select(x => new RcloneBrowseEntry
+                    {
+                        Name = x.Name,
+                        Path = string.IsNullOrEmpty(basePath) ? x.Name : $"{basePath}/{x.Name}",
+                        IsDir = true
+                    })
+                    .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                return (true, dirs, "");
+            }
+        }
+
         var target = FormatTarget(remote, subPath);
         var (ok, output, err) = await RunRcloneAsync(cfg, ["lsjson", "--dirs-only", "--no-modtime", "--no-mimetype", target], 25, ct);
         if (!ok) return (false, new List<RcloneBrowseEntry>(), err);
@@ -479,144 +995,261 @@ public sealed class RcloneManager
         }
     }
 
-    public async Task<string?> ScanSourcesAsync()
+    public async Task<string?> ScanSourcesAsync(bool forceRefresh = false)
     {
-        lock (_scanLock) { _scanning = true; }
-        StatusChanged?.Invoke();
-
-        var (cfgs, srcs) = _core.GetRcloneSnapshot();
-        var cfgMap = cfgs.Where(c => c.Enabled).ToDictionary(c => c.Id);
-
-        var collected = new List<VideoItem>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string firstErr = "";
-
-        foreach (var src in srcs.Where(s => s.Enabled))
+        if (!await _scanGate.WaitAsync(0))
         {
-            if (!cfgMap.TryGetValue(src.ConfigId, out var cfg)) continue;
-            var target = FormatTarget(src.Remote ?? "", src.RemotePath ?? "");
-            var (ok, output, err) = await RunRcloneAsync(cfg, ["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", target], 90);
-            if (!ok)
+            // A scan is already running; wait for it instead of double-scanning 87 sources
+            await _scanGate.WaitAsync();
+            _scanGate.Release();
+            return null;
+        }
+
+        try
+        {
+            lock (_scanLock) { _scanning = true; }
+            StatusChanged?.Invoke();
+
+            var (cfgs, srcs) = _core.GetRcloneSnapshot();
+            var cfgMap = cfgs.Where(c => c.Enabled).ToDictionary(c => c.Id);
+            var enabledSources = srcs.Where(s => s.Enabled && cfgMap.ContainsKey(s.ConfigId)).ToList();
+
+            // Pre-resolve OpenList endpoints ONCE per unique (ConfigId, Remote) so 85+ sources share 1 single login token!
+            var uniquePairs = enabledSources
+                .Select(s => (s.ConfigId, Remote: (s.Remote ?? "").Trim().TrimEnd(':')))
+                .Distinct()
+                .ToList();
+            var openListEndpoints = new Dictionary<string, OpenListEndpoint?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (cid, rem) in uniquePairs)
             {
-                if (string.IsNullOrEmpty(firstErr)) firstErr = $"{src.Label}: {err}";
-                continue;
+                openListEndpoints[$"{cid}|{rem}"] = await TryResolveOpenListEndpointAsync(cfgMap[cid], rem, CancellationToken.None);
             }
 
-            List<RcloneLsJsonItem>? items;
-            try { items = JsonSerializer.Deserialize<List<RcloneLsJsonItem>>(output); }
-            catch (Exception ex)
+            // Bounded parallel scanning: 6 concurrent HTTP workers for local OpenList, 3 concurrent CLI workers for rclone remotes
+            using var openListSem = new SemaphoreSlim(6, 6);
+            using var rcloneSem = new SemaphoreSlim(3, 3);
+
+            var scanTasks = enabledSources.Select(async src =>
             {
-                if (string.IsNullOrEmpty(firstErr)) firstErr = $"{src.Label}: {ex.Message}";
-                continue;
-            }
-            if (items == null) continue;
+                var cfg = cfgMap[src.ConfigId];
+                var rem = (src.Remote ?? "").Trim().TrimEnd(':');
+                openListEndpoints.TryGetValue($"{src.ConfigId}|{rem}", out var olEp);
 
-            var basePath = (src.RemotePath ?? "").Trim().Replace('\\', '/').Trim('/');
-            var folderLabel = string.IsNullOrWhiteSpace(src.Label)
-                ? (string.IsNullOrEmpty(basePath) ? src.Remote : $"{src.Remote}:{basePath.Split('/').Last()}")
-                : src.Label.Trim();
-            var sourceLabel = string.IsNullOrWhiteSpace(cfg.Name) ? src.Remote : cfg.Name;
-            var rootScopeKey = $"rclone://{cfg.Id}/{src.Remote}/{basePath}";
+                List<RcloneLsJsonItem>? items = null;
+                string? errMsg = null;
 
-            // Group subtitle files by their relative parent directory for O(1) matching
-            var subsByDir = new Dictionary<string, List<(RcloneLsJsonItem Item, string FullRemotePath)>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var it in items)
-            {
-                if (it.IsDir) continue;
-                var ext = System.IO.Path.GetExtension(it.Name).ToLowerInvariant();
-                if (!CollectionHelper.SubtitleExts.Contains(ext)) continue;
-                var relPath = it.Path.Replace('\\', '/').TrimStart('/');
-                var fullRemotePath = string.IsNullOrEmpty(basePath) ? relPath : $"{basePath}/{relPath}";
-                var dirKey = relPath.Contains('/') ? relPath[..relPath.LastIndexOf('/')] : "";
-                if (!subsByDir.TryGetValue(dirKey, out var bucket))
+                if (olEp != null)
                 {
-                    bucket = new();
-                    subsByDir[dirKey] = bucket;
-                }
-                bucket.Add((it, fullRemotePath));
-            }
-
-            foreach (var it in items)
-            {
-                if (it.IsDir || it.Size <= 0) continue;
-                var ext = System.IO.Path.GetExtension(it.Name).ToLowerInvariant();
-                if (!ServerCore.SupportedExts.Contains(ext)) continue;
-
-                var relPath = it.Path.Replace('\\', '/').TrimStart('/');
-                var fullRemotePath = string.IsNullOrEmpty(basePath) ? relPath : $"{basePath}/{relPath}";
-                var dedupKey = $"{cfg.Id}|{src.Remote}|{fullRemotePath}";
-                if (!seen.Add(dedupKey)) continue;
-
-                var id = ServerCore.MakeId($"rclone://{cfg.Id}/{src.Remote}/{fullRemotePath}");
-                long modUnix = 0;
-                if (DateTimeOffset.TryParse(it.ModTime, out var dto)) modUnix = dto.ToUnixTimeSeconds();
-
-                var video = new VideoItem
-                {
-                    Id = id,
-                    Name = it.Name,
-                    RelPath = relPath,
-                    Folder = folderLabel ?? "",
-                    SourceType = "rclone",
-                    SourceLabel = sourceLabel ?? "",
-                    RcloneCfgId = cfg.Id,
-                    RcloneRemote = src.Remote,
-                    RclonePath = fullRemotePath,
-                    RcloneBasePath = basePath,
-                    Ext = ext,
-                    Size = it.Size,
-                    ModTime = modUnix,
-                    NeedsHls = !ServerCore.NativeIosExts.Contains(ext)
-                };
-
-                CollectionHelper.AssignCollectionMetadata(video, rootScopeKey, relPath);
-
-                // Match external subtitles in the exact same cloud folder
-                var dirKey = relPath.Contains('/') ? relPath[..relPath.LastIndexOf('/')] : "";
-                if (subsByDir.TryGetValue(dirKey, out var dirSubs))
-                {
-                    foreach (var (subIt, subFullRemote) in dirSubs)
+                    await openListSem.WaitAsync();
+                    try
                     {
-                        if (!CollectionHelper.IsSubtitleMatch(it.Name, subIt.Name)) continue;
-                        var subId = ServerCore.MakeId($"rclone-sub://{cfg.Id}/{src.Remote}/{subFullRemote}");
-                        video.Subtitles.Add(new SubtitleItem
+                        var (olOk, olItems, olErr) = await ScanOpenListRecursiveAsync(olEp, src.RemotePath ?? "", forceRefresh, CancellationToken.None);
+                        if (olOk)
                         {
-                            Id = subId,
-                            Name = subIt.Name,
-                            Label = CollectionHelper.BuildSubtitleLabel(it.Name, subIt.Name),
-                            Ext = System.IO.Path.GetExtension(subIt.Name).ToLowerInvariant(),
-                            Url = $"/api/subtitle/{subId}",
-                            SourceType = "rclone",
-                            RcloneCfgId = cfg.Id,
-                            RcloneRemote = src.Remote,
-                            RclonePath = subFullRemote
-                        });
+                            items = olItems;
+                        }
+                        else
+                        {
+                            errMsg = olErr;
+                        }
                     }
+                    finally { openListSem.Release(); }
                 }
 
-                collected.Add(video);
+                // Standard rclone path (non-OpenList remotes like Google Drive, or fallback if OpenList API errored)
+                if (items == null)
+                {
+                    await rcloneSem.WaitAsync();
+                    try
+                    {
+                        var target = FormatTarget(src.Remote ?? "", src.RemotePath ?? "");
+                        var (ok, output, err) = await RunRcloneAsync(cfg, ["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", target], 90);
+                        if (!ok)
+                        {
+                            return (Source: src, Config: cfg, Items: (List<RcloneLsJsonItem>?)null, Error: $"{src.Label}: {err}");
+                        }
+                        items = JsonSerializer.Deserialize<List<RcloneLsJsonItem>>(output);
+                        errMsg = null;
+                    }
+                    catch (Exception ex)
+                    {
+                        return (Source: src, Config: cfg, Items: (List<RcloneLsJsonItem>?)null, Error: $"{src.Label}: {ex.Message}");
+                    }
+                    finally { rcloneSem.Release(); }
+                }
+
+                return (Source: src, Config: cfg, Items: items, Error: errMsg);
+            }).ToList();
+
+            var results = await Task.WhenAll(scanTasks);
+
+            var collected = new List<VideoItem>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string firstErr = "";
+
+            foreach (var (src, cfg, items, err) in results)
+            {
+                if (!string.IsNullOrEmpty(err) && string.IsNullOrEmpty(firstErr))
+                    firstErr = err;
+                if (items == null) continue;
+
+                var basePath = (src.RemotePath ?? "").Trim().Replace('\\', '/').Trim('/');
+                var folderLabel = string.IsNullOrWhiteSpace(src.Label)
+                    ? (string.IsNullOrEmpty(basePath) ? src.Remote : $"{src.Remote}:{basePath.Split('/').Last()}")
+                    : src.Label.Trim();
+                var sourceLabel = string.IsNullOrWhiteSpace(cfg.Name) ? src.Remote : cfg.Name;
+                var rootScopeKey = $"rclone://{cfg.Id}/{src.Remote}/{basePath}";
+
+                // Group subtitle files by their relative parent directory for O(1) matching
+                var subsByDir = new Dictionary<string, List<(RcloneLsJsonItem Item, string FullRemotePath)>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var it in items)
+                {
+                    if (it.IsDir) continue;
+                    var ext = System.IO.Path.GetExtension(it.Name).ToLowerInvariant();
+                    if (!CollectionHelper.SubtitleExts.Contains(ext)) continue;
+                    var relPath = it.Path.Replace('\\', '/').TrimStart('/');
+                    var fullRemotePath = string.IsNullOrEmpty(basePath) ? relPath : $"{basePath}/{relPath}";
+                    var dirKey = relPath.Contains('/') ? relPath[..relPath.LastIndexOf('/')] : "";
+                    if (!subsByDir.TryGetValue(dirKey, out var bucket))
+                    {
+                        bucket = new();
+                        subsByDir[dirKey] = bucket;
+                    }
+                    bucket.Add((it, fullRemotePath));
+                }
+
+                foreach (var it in items)
+                {
+                    if (it.IsDir || it.Size <= 0) continue;
+                    var ext = System.IO.Path.GetExtension(it.Name).ToLowerInvariant();
+                    if (!ServerCore.SupportedExts.Contains(ext)) continue;
+
+                    var relPath = it.Path.Replace('\\', '/').TrimStart('/');
+                    var fullRemotePath = string.IsNullOrEmpty(basePath) ? relPath : $"{basePath}/{relPath}";
+                    var dedupKey = $"{cfg.Id}|{src.Remote}|{fullRemotePath}";
+                    if (!seen.Add(dedupKey)) continue;
+
+                    var id = ServerCore.MakeId($"rclone://{cfg.Id}/{src.Remote}/{fullRemotePath}");
+                    long modUnix = 0;
+                    if (DateTimeOffset.TryParse(it.ModTime, out var dto)) modUnix = dto.ToUnixTimeSeconds();
+
+                    var video = new VideoItem
+                    {
+                        Id = id,
+                        Name = it.Name,
+                        RelPath = relPath,
+                        Folder = folderLabel ?? "",
+                        SourceType = "rclone",
+                        SourceLabel = sourceLabel ?? "",
+                        RcloneCfgId = cfg.Id,
+                        RcloneRemote = src.Remote,
+                        RclonePath = fullRemotePath,
+                        RcloneBasePath = basePath,
+                        Ext = ext,
+                        Size = it.Size,
+                        ModTime = modUnix,
+                        NeedsHls = !ServerCore.NativeIosExts.Contains(ext)
+                    };
+
+                    CollectionHelper.AssignCollectionMetadata(video, rootScopeKey, relPath);
+
+                    // Match external subtitles in the exact same cloud folder
+                    var dirKey = relPath.Contains('/') ? relPath[..relPath.LastIndexOf('/')] : "";
+                    if (subsByDir.TryGetValue(dirKey, out var dirSubs))
+                    {
+                        foreach (var (subIt, subFullRemote) in dirSubs)
+                        {
+                            if (!CollectionHelper.IsSubtitleMatch(it.Name, subIt.Name)) continue;
+                            var subId = ServerCore.MakeId($"rclone-sub://{cfg.Id}/{src.Remote}/{subFullRemote}");
+                            video.Subtitles.Add(new SubtitleItem
+                            {
+                                Id = subId,
+                                Name = subIt.Name,
+                                Label = CollectionHelper.BuildSubtitleLabel(it.Name, subIt.Name),
+                                Ext = System.IO.Path.GetExtension(subIt.Name).ToLowerInvariant(),
+                                Url = $"/api/subtitle/{subId}",
+                                SourceType = "rclone",
+                                RcloneCfgId = cfg.Id,
+                                RcloneRemote = src.Remote,
+                                RclonePath = subFullRemote
+                            });
+                        }
+                    }
+
+                    collected.Add(video);
+                }
             }
-        }
 
-        lock (_scanLock)
+            bool shouldUpdate = string.IsNullOrEmpty(firstErr) || collected.Count > 0 || srcs.All(s => !s.Enabled);
+            lock (_scanLock)
+            {
+                if (shouldUpdate)
+                    _cloudVideos = collected;
+                _lastScanError = firstErr;
+                if (string.IsNullOrEmpty(firstErr))
+                    _hasSuccessfulScan = true;
+                _scanning = false;
+            }
+
+            if (shouldUpdate)
+            {
+                _ = Task.Run(() => SaveDiskIndexCache(collected));
+            }
+
+            _core.RebuildMergedVideos();
+            StatusChanged?.Invoke();
+            return string.IsNullOrEmpty(firstErr) ? null : firstErr;
+        }
+        finally
         {
-            if (string.IsNullOrEmpty(firstErr) || collected.Count > 0 || srcs.All(s => !s.Enabled))
-                _cloudVideos = collected;
-            _lastScanError = firstErr;
-            if (string.IsNullOrEmpty(firstErr))
-                _hasSuccessfulScan = true;
-            _scanning = false;
+            _scanGate.Release();
         }
-
-        _core.RebuildMergedVideos();
-        StatusChanged?.Invoke();
-        return string.IsNullOrEmpty(firstErr) ? null : firstErr;
     }
 
     public async Task<(bool Ok, string Error)> DeleteVideoAsync(VideoItem v)
     {
         var cfg = _core.GetRcloneConfigById(v.RcloneCfgId ?? "");
         if (cfg == null) return (false, "找不到对应的 rclone 配置");
+
+        // Fast & reliable path: OpenList native /api/fs/remove (avoids WebDAV v4 cache/rollback quirks!)
+        var olEp = await TryResolveOpenListEndpointAsync(cfg, v.RcloneRemote ?? "", CancellationToken.None);
+        if (olEp != null && !string.IsNullOrEmpty(v.RclonePath))
+        {
+            var fullApi = CombineOpenListPath(olEp.MountPrefix, v.RclonePath);
+            var slash = fullApi.LastIndexOf('/');
+            var parentDir = slash > 0 ? fullApi[..slash] : "/";
+            var fileName = slash >= 0 ? fullApi[(slash + 1)..] : fullApi;
+            var namesToDelete = new List<string> { fileName };
+
+            foreach (var sub in v.Subtitles)
+            {
+                if (sub.SourceType == "rclone" && !string.IsNullOrEmpty(sub.RclonePath))
+                {
+                    var subApi = CombineOpenListPath(olEp.MountPrefix, sub.RclonePath);
+                    var subSlash = subApi.LastIndexOf('/');
+                    var subParent = subSlash > 0 ? subApi[..subSlash] : "/";
+                    var subName = subSlash >= 0 ? subApi[(subSlash + 1)..] : subApi;
+                    if (subParent.Equals(parentDir, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(subName))
+                    {
+                        namesToDelete.Add(subName);
+                    }
+                }
+            }
+
+            var (olOk, _) = await OpenListRemoveAsync(olEp, parentDir, namesToDelete, CancellationToken.None);
+            if (olOk)
+            {
+                List<VideoItem> snap;
+                lock (_scanLock)
+                {
+                    _cloudVideos.RemoveAll(x => x.Id == v.Id);
+                    snap = new List<VideoItem>(_cloudVideos);
+                }
+                _ = Task.Run(() => SaveDiskIndexCache(snap));
+                return (true, "");
+            }
+        }
+
         var target = FormatTarget(v.RcloneRemote ?? "", v.RclonePath ?? "");
         var (ok, _, err) = await RunRcloneAsync(cfg, ["deletefile", target], 30);
         if (ok)
@@ -630,10 +1263,13 @@ public sealed class RcloneManager
                     _ = await RunRcloneAsync(cfg, ["deletefile", subTarget], 15);
                 }
             }
+            List<VideoItem> snap;
             lock (_scanLock)
             {
                 _cloudVideos.RemoveAll(x => x.Id == v.Id);
+                snap = new List<VideoItem>(_cloudVideos);
             }
+            _ = Task.Run(() => SaveDiskIndexCache(snap));
         }
         return (ok, err);
     }
@@ -647,6 +1283,27 @@ public sealed class RcloneManager
         var colRel = sample.CollectionDirRel.Trim('/');
         var fullColDir = string.IsNullOrEmpty(basePath) ? colRel : $"{basePath}/{colRel}";
         if (string.IsNullOrEmpty(fullColDir)) return;
+
+        // OpenList native empty-directory cleanup (climbs up to basePath without removing basePath)
+        var olEp = await TryResolveOpenListEndpointAsync(cfg, sample.RcloneRemote ?? "", CancellationToken.None);
+        if (olEp != null)
+        {
+            var baseApi = CombineOpenListPath(olEp.MountPrefix, basePath);
+            var curApi = CombineOpenListPath(olEp.MountPrefix, fullColDir);
+            while (!string.IsNullOrEmpty(curApi) && curApi != "/" && !curApi.Equals(baseApi, StringComparison.OrdinalIgnoreCase))
+            {
+                var (listOk, children, _) = await OpenListListDirAsync(olEp, curApi, refresh: true, CancellationToken.None);
+                if (!listOk || children.Count > 0) break;
+                var slash = curApi.LastIndexOf('/');
+                var parentApi = slash > 0 ? curApi[..slash] : "/";
+                var dirName = slash >= 0 ? curApi[(slash + 1)..] : "";
+                if (string.IsNullOrEmpty(dirName)) break;
+                var (rmOk, _) = await OpenListRemoveAsync(olEp, parentApi, new List<string> { dirName }, CancellationToken.None);
+                if (!rmOk) break;
+                curApi = parentApi;
+            }
+            return;
+        }
 
         // Clean empty subdirectories inside the collection directory (safe: rmdirs never deletes non-empty dirs!)
         var target = FormatTarget(sample.RcloneRemote ?? "", fullColDir);

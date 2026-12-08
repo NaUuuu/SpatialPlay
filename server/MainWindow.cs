@@ -453,8 +453,8 @@ public sealed class MainWindow : Window
         stack.Children.Add(MakePageHeader("运行概览", "支持 iPhone 原生 App 自动发现（Bonjour + UDP 25252）与网页 PWA", "立即重扫全部", async () =>
         {
             ShowToast("正在重新扫描本地与网盘视频...");
-            await Task.Run(() => _core.ScanLocalVideos());
-            await _core.Rclone.ScanSourcesAsync();
+            await Task.Run(() => _core.ScanLocalVideos(forceRebuild: true));
+            await _core.Rclone.ScanSourcesAsync(forceRefresh: true);
             ShowToast("全量扫描完成");
         }));
 
@@ -573,7 +573,7 @@ public sealed class MainWindow : Window
         stack.Children.Add(MakePageHeader("Rclone 网盘管理", "支持多个 rclone.conf 且每份配置独立设置代理或直连，内置 VFS 缓存加速拖进度条", "刷新网盘视频", async () =>
         {
             ShowToast("正在扫描已选网盘目录...");
-            var err = await _core.Rclone.ScanSourcesAsync();
+            var err = await _core.Rclone.ScanSourcesAsync(forceRefresh: true);
             ShowToast(err == null ? "网盘视频已更新" : "部分网盘扫描异常: " + err);
         }));
 

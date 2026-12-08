@@ -69,8 +69,8 @@ public static class Program
         var rescanItem = new WinForms.ToolStripMenuItem("立即重扫本地与网盘");
         rescanItem.Click += async (_, _) =>
         {
-            await Task.Run(() => core.ScanLocalVideos());
-            await core.Rclone.ScanSourcesAsync();
+            await Task.Run(() => core.ScanLocalVideos(forceRebuild: true));
+            await core.Rclone.ScanSourcesAsync(forceRefresh: true);
         };
         menu.Items.Add(rescanItem);
 
